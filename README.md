@@ -761,6 +761,9 @@ python -m pytest
 python -m pytest tests/test_realtime_auth.py tests/test_realtime_bridge_parity.py
 ```
 
+When a PR bumps the package version, prefix its title with the new semantic version
+in backticks, followed by a colon and space: `` `0.0.0`: PR title ``.
+
 ## Architecture Notes
 
 - Agent-scoped: runtime should use an Inkbox agent-scoped API key.
