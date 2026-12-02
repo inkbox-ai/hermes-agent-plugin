@@ -942,3 +942,36 @@ def test_tracked_delivery_failure_is_diagnostic_in_both_ingress_paths(factory, m
                 await ingress.close()
             await instance.receiver.close()
     asyncio.run(run())
+
+
+def test_classified_model_failure_does_not_pause_the_conversation(factory):
+    from inkbox_plugin.managed_lifecycle import status
+
+    async def run():
+        instance = factory()
+        instance.adapter._running = True
+        refused = []
+
+        async def handle(item):
+            instance.inputs.append(item)
+            await instance.adapter.on_processing_start(item)
+            if not refused:
+                refused.append(item)
+                item._inkbox_failure_code = "model_quota_exceeded"
+                await instance.adapter.on_processing_complete(item, "failure")
+            else:
+                await instance.adapter.on_processing_complete(item, "success")
+
+        instance.adapter.handle_message = handle
+        await instance.receiver.accept(event())
+        await idle(instance)
+        row = next(iter(instance.receiver.rows.values()))
+        assert row["state"] != "paused"
+        assert row["turns"][0]["state"] == "quarantined" and row["turns"][0]["error_code"] == "model_quota_exceeded"
+        assert status(instance.adapter)["last_delivery_failure"]["code"] == "model_quota_exceeded"
+        await instance.receiver.accept(event(phase="live", number=4))
+        await idle(instance)
+        assert len(instance.inputs) == 2
+        assert row["turns"][-1]["state"] == "completed"
+        await instance.receiver.close()
+    asyncio.run(run())

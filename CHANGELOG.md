@@ -5,6 +5,7 @@
 - Settle a hosted turn that the model provider refused as a known failure instead of an unknown outcome. Hermes failure reasons map to `model_quota_exceeded` (billing or credit), `model_auth_failed` (authentication, permission, or model access), and `model_unavailable` (rate limits, overload, and server errors that remain after Hermes' own retries). The turn is not replayed, does not hold its conversation or keep the agent busy, and its code is published as `last_delivery_failure`. Any other failure still leaves the outcome unknown. `native_sender_not_authorized` is unchanged.
 - Use the managed delivery inbox from the Inkbox SDK instead of a private copy. A duplicate of a pending delivery now refreshes its `data` and `timestamp`, and `summary()` also reports `in_flight` and `unsettled`.
 - Require Inkbox SDK 0.7.44; the setup wizard installs and checks for it.
+- When the model provider refuses a turn, the person who wrote in gets one short apology instead of the provider's error text, which Hermes reported twice (a status line and the turn's reply). A refused Companion turn no longer pauses its conversation; the next message runs normally. A voice-note delivery that settled with a known failure no longer logs an unknown outcome at every start.
 
 ## 0.2.42 (unreleased)
 

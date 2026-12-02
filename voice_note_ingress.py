@@ -70,7 +70,7 @@ class VoiceNoteIngress:
         self.running = True
         for (event_id,) in self.db.execute("SELECT event_id FROM deliveries WHERE state='pending'").fetchall():
             self._schedule(event_id)
-        if self.db.execute("SELECT 1 FROM deliveries WHERE state='unknown' LIMIT 1").fetchone():
+        if self.db.execute("SELECT 1 FROM deliveries WHERE state='unknown' AND settled_at IS NULL LIMIT 1").fetchone():
             logger.error("A voice-note admission has an unknown outcome and requires review before replay")
 
     def owns(self, channel: str, message_id: str) -> bool:

@@ -230,3 +230,19 @@ def test_diagnostics_identify_only_unconfirmed_originals(tmp_path, monkeypatch):
         assert ingress.db.execute("SELECT state FROM deliveries").fetchone() == ("unknown",)
         await close(adapter, ingress)
     asyncio.run(scenario())
+
+
+def test_startup_flags_only_unsettled_unknown_outcomes(tmp_path, monkeypatch, caplog):
+    async def scenario():
+        adapter, ingress, _, _, _ = receiver(tmp_path, monkeypatch)
+        ingress.accept(original())
+        ingress.db.execute("UPDATE deliveries SET state='unknown',settled_at=1,failure_code='model_quota_exceeded'")
+        with caplog.at_level("ERROR", logger=ingress_module.logger.name):
+            ingress.start()
+        assert "requires review before replay" not in caplog.text
+        ingress.db.execute("UPDATE deliveries SET settled_at=NULL,failure_code=NULL")
+        with caplog.at_level("ERROR", logger=ingress_module.logger.name):
+            ingress.start()
+        assert "requires review before replay" in caplog.text
+        await close(adapter, ingress)
+    asyncio.run(scenario())
