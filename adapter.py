@@ -359,6 +359,22 @@ def _positive_sms_clauses(
     ]
 
 
+def _load_turn_outcomes(path: Path) -> Tuple[int, Optional[Dict[str, Any]]]:
+    """The last successful turn time and the latest plain-turn refusal saved by a previous run."""
+    try:
+        saved = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return 0, None
+    success = saved.get("last_turn_success_unix_ms") if isinstance(saved, dict) else None
+    failure = saved.get("ordinary_delivery_failure") if isinstance(saved, dict) else None
+    if not isinstance(success, int):
+        success = 0
+    if not (isinstance(failure, dict) and isinstance(failure.get("code"), str)
+            and isinstance(failure.get("finished_unix_ms"), int)):
+        failure = None
+    return success, failure
+
+
 def _write_private_json_atomic(path: Path, value: Any) -> None:
     """Write JSON without exposing a permissive temporary-file window."""
     tmp = path.with_suffix(f"{path.suffix}.tmp")
@@ -1673,11 +1689,18 @@ _ADMIN_NOTICE_METADATA_TYPES: frozenset = frozenset({
 MODEL_FAILURE_REPLY = "Sorry, I hit an error while working on that and had to stop. Try sending it again."
 _MODEL_FAILURE_REPLY_WINDOW_SECONDS = 120.0
 _HOST_MODEL_FAILURE_RE = re.compile(
-    r"^\W*(?:billing or credits exhausted"
-    r"|provider reported usage/credit exhaustion"
-    r"|[^\n]{0,80}?\brejected (?:the request and retrying won't help|your api key|your sign-in)"
-    r"|(?:api call failed after \d+ retries|the request failed)\s*:[^\n]*?"
-    r"(?:\b(?:401|402|403|429)\b|payment[ _]required|insufficient[ _]quota|credit balance|billing|invalid[ _]api[ _]key))",
+    r"^(?:\W*(?:billing or credits exhausted\s*[:\u2014-]"
+    r"|provider reported usage/credit exhaustion\b"
+    r"|[^\n]{0,80}?\brejected your (?:api key|sign-in), so the model can't be reached\."
+    r"|[^\n]{0,80}?\brejected the request and retrying won't help\. pick another model with /model"
+    r"|model '[^'\n]{1,200}' isn't available on [^\n]{1,80}?\. pick a different model with /model"
+    r"|[^\n]{0,80}?\b(?:rate-limited every one of \d+ attempts|reported it was overloaded on all \d+ attempts"
+    r"|returned a server error on all \d+ attempts|didn't respond in time on any of \d+ attempts"
+    r"|didn't answer after \d+ attempts|is rate-limiting requests right now)"
+    r" \u2014 [^\n]*hermes fallback add)"
+    # Status lines Hermes posts as the turn fails.
+    r"|\u274c\s*(?:[^\n]{0,80}?\brejected the request and retrying won't help:"
+    r"|rate limited after \d+ (?:attempt|retries)\b|api failed after \d+ retries\b))",
     re.IGNORECASE,
 )
 
@@ -2532,6 +2555,8 @@ class InkboxAdapter(BasePlatformAdapter):
             "inkbox_hosted_call_completions.json"
         )
         self._hosted_call_registry_owner = uuid.uuid4().hex
+        self._turn_outcomes_path = _inkbox_state_path().with_name("inkbox_turn_outcomes.json")
+        self._last_turn_success_unix_ms, self._ordinary_delivery_failure = _load_turn_outcomes(self._turn_outcomes_path)
         response_mode(self, "group_reply_mode")
         response_mode(self, "companion_response_mode")
         self._companion: Optional[CompanionReceiver] = None
@@ -6332,6 +6357,18 @@ class InkboxAdapter(BasePlatformAdapter):
                 data=data,
             )
 
+    def _save_turn_outcomes(self) -> None:
+        """Keep the hosted failure warning's inputs across a restart; only a hosted agent reports them."""
+        if getattr(self, "_managed_receiver", None) is None:
+            return
+        try:
+            _write_private_json_atomic(self._turn_outcomes_path, {
+                "last_turn_success_unix_ms": self._last_turn_success_unix_ms,
+                "ordinary_delivery_failure": self._ordinary_delivery_failure,
+            })
+        except OSError as exc:
+            logger.warning("[Inkbox] Could not save turn outcomes: %s", exc)
+
     async def on_processing_complete(
         self,
         event: MessageEvent,
@@ -6354,6 +6391,7 @@ class InkboxAdapter(BasePlatformAdapter):
                 and not getattr(event, "_inkbox_failure_code", None) and not getattr(actual, "_inkbox_failure_code", None)):
             # A refused turn whose error reply was delivered also reports success; only one without a failure code counts.
             self._last_turn_success_unix_ms = int(time.time() * 1000)
+            self._save_turn_outcomes()
         if getattr(self, "_companion", None) is not None and self._companion.processing(event, outcome):
             return
         if getattr(self, "_native_turns", None) is not None and self._native_turns.processing(actual, outcome):
@@ -6361,6 +6399,7 @@ class InkboxAdapter(BasePlatformAdapter):
         if code := getattr(event, "_inkbox_failure_code", None):
             # A plain email or text turn settles on admission; its refusal is published by status.
             self._ordinary_delivery_failure = {"event_id": None, "code": code, "finished_unix_ms": int(time.time() * 1000)}
+            self._save_turn_outcomes()
         chat_id = str(event.source.chat_id)
         hosted = self._hosted_call_processing_data(event)
         if hosted is not None:

@@ -64,6 +64,34 @@ def test_later_successful_turn_clears_the_failure_and_a_later_failure_shows():
     assert status(adapter)["last_delivery_failure"]["code"] == "model_quota_exceeded"
 
 
+def test_a_sender_rejection_is_not_cleared_by_a_later_success():
+    receiver = SimpleNamespace(tasks={}, outbound=set(), rows={"contact": {"turns": [
+        {"state": "failed", "error_code": "native_sender_not_authorized", "rejected_unix_ms": 10, "fenced": True}]}})
+    adapter = SimpleNamespace(is_connected=True, _native_turns=receiver, _last_turn_success_unix_ms=30)
+    assert status(adapter)["last_delivery_failure"]["code"] == "native_sender_not_authorized"
+
+
+def test_turn_outcomes_survive_a_restart(tmp_path):
+    from inkbox_plugin.adapter import InkboxAdapter, _load_turn_outcomes
+
+    path = tmp_path / "inkbox_turn_outcomes.json"
+    assert _load_turn_outcomes(path) == (0, None)
+    adapter = object.__new__(InkboxAdapter)
+    adapter._managed_receiver, adapter._turn_outcomes_path = object(), path
+    adapter._ordinary_delivery_failure = {"event_id": None, "code": "model_quota_exceeded", "finished_unix_ms": 20}
+    adapter._last_turn_success_unix_ms = 30
+    adapter._save_turn_outcomes()
+    success, failure = _load_turn_outcomes(path)
+    assert (success, failure["code"]) == (30, "model_quota_exceeded")
+    # The cleared warning stays cleared, and a refusal newer than the last success still shows.
+    assert "last_delivery_failure" not in status(SimpleNamespace(
+        is_connected=True, _last_turn_success_unix_ms=success, _ordinary_delivery_failure=failure))
+    restarted = SimpleNamespace(is_connected=True, _last_turn_success_unix_ms=10, _ordinary_delivery_failure=failure)
+    assert status(restarted)["last_delivery_failure"]["code"] == "model_quota_exceeded"
+    path.write_text("not json")
+    assert _load_turn_outcomes(path) == (0, None)
+
+
 def test_only_a_turn_without_a_failure_code_counts_as_success(monkeypatch):
     from inkbox_plugin import adapter as adapter_module
     from inkbox_plugin.adapter import InkboxAdapter

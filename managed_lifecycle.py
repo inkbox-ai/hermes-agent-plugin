@@ -1,4 +1,5 @@
 """Activity and admission fences for a supervised plugin."""
+from .managed_work import _MODEL_FAILURES
 
 
 def _uncertain(value):
@@ -50,8 +51,10 @@ def status(adapter):
     ordinary = getattr(adapter, "_ordinary_delivery_failure", None)
     if ordinary and ordinary["finished_unix_ms"] > (failure or {}).get("finished_unix_ms", 0):
         failure = ordinary
-    # A later successful agent turn means the agent has recovered.
-    if failure and getattr(adapter, "_last_turn_success_unix_ms", 0) > failure["finished_unix_ms"]:
+    # A later successful agent turn means the agent has recovered from a model refusal; a sender
+    # rejection stays until it is dismissed.
+    if (failure and failure["code"] in set(_MODEL_FAILURES.values())
+            and getattr(adapter, "_last_turn_success_unix_ms", 0) > failure["finished_unix_ms"]):
         failure = None
     return {"ready": bool(adapter.is_connected) and not getattr(adapter, "_managed_draining", False),
             "active": active, "unknown": unknown, "unsettled": unsettled, "review_required": review_required,
