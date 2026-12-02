@@ -6350,6 +6350,10 @@ class InkboxAdapter(BasePlatformAdapter):
                 journal.complete(str(event.source.chat_id), str(event.message_id))
             else:
                 journal.release(str(event.source.chat_id), str(event.message_id))
+        if (str(getattr(outcome, "value", outcome)).lower() == "success"
+                and not getattr(event, "_inkbox_failure_code", None) and not getattr(actual, "_inkbox_failure_code", None)):
+            # A refused turn whose error reply was delivered also reports success; only one without a failure code counts.
+            self._last_turn_success_unix_ms = int(time.time() * 1000)
         if getattr(self, "_companion", None) is not None and self._companion.processing(event, outcome):
             return
         if getattr(self, "_native_turns", None) is not None and self._native_turns.processing(actual, outcome):

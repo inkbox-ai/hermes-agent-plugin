@@ -6,6 +6,7 @@
 - Use the managed delivery inbox from the Inkbox SDK instead of a private copy. A duplicate of a pending delivery now refreshes its `data` and `timestamp`, and `summary()` also reports `in_flight` and `unsettled`.
 - Require Inkbox SDK 0.7.44; the setup wizard installs and checks for it.
 - When the model provider refuses a turn, the person who wrote in gets one short apology instead of the provider's error text, which Hermes reported twice (a status line and the turn's reply). A refused Companion turn no longer pauses its conversation; the next message runs normally. A voice-note delivery that settled with a known failure no longer logs an unknown outcome at every start.
+- `last_delivery_failure` is no longer published once a later agent turn finishes successfully without a failure code, including for plain email and text turns and Companion turns that the managed inbox does not hold.
 
 ## 0.2.42 (unreleased)
 

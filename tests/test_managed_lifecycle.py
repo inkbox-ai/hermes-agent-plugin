@@ -53,3 +53,45 @@ def test_plain_turn_refusal_is_published_when_newest():
     assert status(adapter)["last_delivery_failure"]["code"] == "model_quota_exceeded"
     adapter._ordinary_delivery_failure["finished_unix_ms"] = 5
     assert status(adapter)["last_delivery_failure"]["code"] == "model_auth_failed"
+
+
+def test_later_successful_turn_clears_the_failure_and_a_later_failure_shows():
+    adapter = SimpleNamespace(is_connected=True,
+                              _ordinary_delivery_failure={"event_id": None, "code": "model_quota_exceeded", "finished_unix_ms": 20})
+    adapter._last_turn_success_unix_ms = 30
+    assert "last_delivery_failure" not in status(adapter)
+    adapter._last_turn_success_unix_ms = 10
+    assert status(adapter)["last_delivery_failure"]["code"] == "model_quota_exceeded"
+
+
+def test_only_a_turn_without_a_failure_code_counts_as_success(monkeypatch):
+    from inkbox_plugin import adapter as adapter_module
+    from inkbox_plugin.adapter import InkboxAdapter
+
+    adapter = object.__new__(InkboxAdapter)
+    adapter._running = True
+    adapter._companion = adapter._native_turns = None
+    adapter._hosted_call_processing_data = lambda _event: None
+    monkeypatch.setattr("inkbox_plugin.native_envelope.route_for", lambda *_args: None)
+    clock = iter([1.0, 2.0, 3.0, 4.0])
+    monkeypatch.setattr(adapter_module.time, "time", lambda: next(clock))
+
+    def event(code=None):
+        value = SimpleNamespace(source=SimpleNamespace(chat_id="email:thread"), message_id="m", raw_message={}, metadata={})
+        if code:
+            value._inkbox_failure_code = code
+        return value
+
+    async def scenario():
+        # The refused turn's apology was delivered, so the host reports success.
+        await adapter.on_processing_complete(event("model_quota_exceeded"), "success")
+        assert status_of(adapter)["code"] == "model_quota_exceeded"
+        await adapter.on_processing_complete(event(), "success")
+        assert status_of(adapter) is None
+        await adapter.on_processing_complete(event("model_auth_failed"), "failure")
+        assert status_of(adapter)["code"] == "model_auth_failed"
+
+    def status_of(value):
+        return status(value).get("last_delivery_failure")
+
+    asyncio.run(scenario())

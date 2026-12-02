@@ -975,3 +975,27 @@ def test_classified_model_failure_does_not_pause_the_conversation(factory):
         assert row["turns"][-1]["state"] == "completed"
         await instance.receiver.close()
     asyncio.run(run())
+
+
+def test_refused_turn_reported_as_success_keeps_its_failure(factory):
+    from inkbox_plugin.managed_lifecycle import status
+
+    async def run():
+        instance = factory()
+        instance.adapter._running = True
+
+        async def handle(item):
+            instance.inputs.append(item)
+            await instance.adapter.on_processing_start(item)
+            item._inkbox_failure_code = "model_quota_exceeded"
+            # The host reports success once its apology for the refusal is delivered.
+            await instance.adapter.on_processing_complete(item, "success")
+
+        instance.adapter.handle_message = handle
+        await instance.receiver.accept(event())
+        await idle(instance)
+        turn = next(iter(instance.receiver.rows.values()))["turns"][0]
+        assert turn["error_code"] == "model_quota_exceeded"
+        assert status(instance.adapter)["last_delivery_failure"]["code"] == "model_quota_exceeded"
+        await instance.receiver.close()
+    asyncio.run(run())
