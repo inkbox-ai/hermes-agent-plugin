@@ -6,13 +6,13 @@ from inkbox_plugin.managed_lifecycle import status
 
 def test_idle_daemon_and_future_jobs_are_not_active():
     adapter = SimpleNamespace(is_connected=True)
-    assert status(adapter) == {"ready": True, "active": 0, "unknown": False}
+    assert status(adapter) == {"ready": True, "active": 0, "unknown": False, "unsettled": 0, "review_required": 0}
 
 
 def test_conversation_quarantine_does_not_disable_transport():
     receiver = SimpleNamespace(tasks={}, outbound=set(), rows={"contact": {"turns": [{"state": "uncertain"}]}})
     adapter = SimpleNamespace(is_connected=True, _native_turns=receiver)
-    assert status(adapter) == {"ready": True, "active": 0, "unknown": True}
+    assert status(adapter) == {"ready": True, "active": 0, "unknown": True, "unsettled": 0, "review_required": 0}
     adapter._managed_draining = True
     assert not status(adapter)["ready"]
 
