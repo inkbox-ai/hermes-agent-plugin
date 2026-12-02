@@ -277,7 +277,8 @@ def test_hosted_sms_commitment_uses_exact_tool_success_contract(tmp_path):
     assert len(events) == 1
     prompt = events[0].text
     assert "SMS post-call tool contract:" in prompt
-    assert "copy it verbatim" in prompt
+    assert "send exactly those details" in prompt
+    assert "never prefer transcript wording over the action's details" in prompt
     assert "acknowledgment, summary, or generic follow-up" in prompt
     assert "use inkbox_send_sms" in prompt
     assert "tool_search" in prompt
@@ -573,7 +574,8 @@ def test_hosted_sms_missing_tool_enqueues_one_correction(tmp_path, monkeypatch):
     assert len(events) == 2
     correction = events[1]
     assert "only correction attempt" in correction.text
-    assert "copy it verbatim" in correction.text
+    assert "send exactly those details" in correction.text
+    assert "never prefer transcript wording over the action's details" in correction.text
     assert "Do not reply [SILENT] or skip the tool" in correction.text
     assert correction.raw_message["_inkbox_hosted_reconciliation_attempt"] == 2
     receipt = instance._read_hosted_call_registry()["call-1"]

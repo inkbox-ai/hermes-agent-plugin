@@ -261,6 +261,14 @@ logger = logging.getLogger(__name__)
 _host_final_reply = ContextVar("inkbox_host_final_reply", default=None)
 
 
+# The saved action is the caller's structured request; a live transcript can mishear the same words.
+_POST_CALL_BODY_RULE = (
+    "If an open post-call action's details contain the message body, send exactly "
+    "those details. Use the transcript only to find a body the action does not "
+    "contain, and never prefer transcript wording over the action's details. Do not "
+    "replace the body with an acknowledgment, summary, or generic follow-up."
+)
+
 class _ExpectedTunnelIdleFilter(logging.Filter):
     """Drop the SDK's per-slot warning for a normal idle intake timeout."""
 
@@ -5368,9 +5376,7 @@ class InkboxAdapter(BasePlatformAdapter):
             "Call inkbox_send_sms exactly once with `to` set to the exact "
             f"authoritative remote number `{remote_phone}` and `text` set to "
             "the still-needed SMS body from the SMS-only context below.",
-            "If the caller supplied an exact message body in the action or "
-            "transcript, copy it verbatim. Do not replace it with an "
-            "acknowledgment, summary, or generic follow-up.",
+            _POST_CALL_BODY_RULE,
             "Do not use conversationId, another recipient, or plain prose. "
             "Do not reply [SILENT] or skip the tool in this correction turn. "
             "Do not execute any non-SMS post-call action. Stop after the tool result.",
@@ -9198,9 +9204,7 @@ class InkboxAdapter(BasePlatformAdapter):
                 f"remote number `{escaped_remote}` and `text` set to the "
                 "requested SMS body. Do not use conversationId for this "
                 "post-call send.",
-                "If the caller supplied an exact message body in the action or "
-                "transcript, copy it verbatim. Do not replace it with an "
-                "acknowledgment, summary, or generic follow-up.",
+                _POST_CALL_BODY_RULE,
                 "The SMS commitment is complete only after inkbox_send_sms "
                 "returns a success payload with `ok: true`. Plain text is not "
                 "a send and does not complete the commitment.",
@@ -10070,9 +10074,7 @@ class InkboxAdapter(BasePlatformAdapter):
             "Do not merely say still-needed actions are impossible. If an email, "
             "SMS, note, or contact update is still needed and enough recipient/"
             "content info is present, perform it.",
-            "If the caller supplied an exact message body in the action or "
-            "transcript, copy it verbatim. Do not replace it with an "
-            "acknowledgment, summary, or generic follow-up.",
+            _POST_CALL_BODY_RULE,
             "Do NOT send a confirmation follow-up after successful work unless the "
             "caller explicitly requested one. Only if required information is "
             "missing, ask the caller for the missing information. Try SMS first; "

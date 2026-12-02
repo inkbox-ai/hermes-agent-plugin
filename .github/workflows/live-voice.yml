@@ -234,6 +234,7 @@ jobs:
           uv run --no-project python "$GITHUB_WORKSPACE/tests/ci/summarize_live_failure.py" gateway "$GATEWAY_LOG"
           uv run --no-project python "$GITHUB_WORKSPACE/tests/ci/summarize_live_failure.py" driver "$DRIVER_LOG"
           uv run --no-project python "$GITHUB_WORKSPACE/tests/ci/summarize_live_failure.py" hermes "$HERMES_HOME/logs/gateway.log"
+          uv run --no-project python "$GITHUB_WORKSPACE/tests/ci/summarize_live_failure.py" post-call "$HERMES_HOME/state.db"
 
       - name: Tear down (always)
         if: always()
