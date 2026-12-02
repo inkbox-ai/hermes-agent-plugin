@@ -47,6 +47,9 @@ def status(adapter):
                 if (turn.get("error_code") in FAILURE_CODES
                         and turn.get("rejected_unix_ms", 0) > (failure or {}).get("finished_unix_ms", 0)):
                     failure = {"event_id": None, "code": turn["error_code"], "finished_unix_ms": turn["rejected_unix_ms"]}
+    ordinary = getattr(adapter, "_ordinary_delivery_failure", None)
+    if ordinary and ordinary["finished_unix_ms"] > (failure or {}).get("finished_unix_ms", 0):
+        failure = ordinary
     return {"ready": bool(adapter.is_connected) and not getattr(adapter, "_managed_draining", False),
             "active": active, "unknown": unknown, "unsettled": unsettled, "review_required": review_required,
             **({"last_delivery_failure": failure} if failure else {})}

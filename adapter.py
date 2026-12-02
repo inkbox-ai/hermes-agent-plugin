@@ -6319,6 +6319,9 @@ class InkboxAdapter(BasePlatformAdapter):
             return
         if getattr(self, "_native_turns", None) is not None and self._native_turns.processing(actual, outcome):
             return
+        if code := getattr(event, "_inkbox_failure_code", None):
+            # A plain email or text turn settles on admission; its refusal is published by status.
+            self._ordinary_delivery_failure = {"event_id": None, "code": code, "finished_unix_ms": int(time.time() * 1000)}
         chat_id = str(event.source.chat_id)
         hosted = self._hosted_call_processing_data(event)
         if hosted is not None:

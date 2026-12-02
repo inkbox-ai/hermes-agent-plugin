@@ -43,3 +43,13 @@ def test_fenced_or_previous_boot_unknown_does_not_pin_unrelated_work(monkeypatch
     assert status(adapter)['unknown'] is True
     turn['fenced'] = True
     assert status(adapter)['unknown'] is False
+
+
+def test_plain_turn_refusal_is_published_when_newest():
+    receiver = SimpleNamespace(tasks={}, outbound=set(), rows={"contact": {"turns": [
+        {"state": "failed", "error_code": "model_auth_failed", "rejected_unix_ms": 10, "fenced": True}]}})
+    adapter = SimpleNamespace(is_connected=True, _native_turns=receiver,
+                              _ordinary_delivery_failure={"event_id": None, "code": "model_quota_exceeded", "finished_unix_ms": 20})
+    assert status(adapter)["last_delivery_failure"]["code"] == "model_quota_exceeded"
+    adapter._ordinary_delivery_failure["finished_unix_ms"] = 5
+    assert status(adapter)["last_delivery_failure"]["code"] == "model_auth_failed"
