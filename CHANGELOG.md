@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.43 (unreleased)
+
+- Settle a hosted turn that the model provider refused as a known failure instead of an unknown outcome. Hermes failure reasons map to `model_quota_exceeded` (billing or credit), `model_auth_failed` (authentication, permission, or model access), and `model_unavailable` (rate limits, overload, and server errors that remain after Hermes' own retries). The turn is not replayed, does not hold its conversation or keep the agent busy, and its code is published as `last_delivery_failure`. Any other failure still leaves the outcome unknown. `native_sender_not_authorized` is unchanged.
+- Use the managed delivery inbox from the Inkbox SDK instead of a private copy. A duplicate of a pending delivery now refreshes its `data` and `timestamp`, and `summary()` also reports `in_flight` and `unsettled`.
+- Require Inkbox SDK 0.7.44; the setup wizard installs and checks for it.
+
 ## 0.2.42 (unreleased)
 
 - Fail an inbound A2A task with a generic reason when its Hermes turn fails without an explicit outcome, instead of leaving it working. Explicit outcomes, cancellations, and tasks the server already shows as settled are unchanged. Reporting the failure is tried up to 3 times; if it still cannot be reported, the task keeps its failed-turn receipt. A failed task-registry write no longer stops the next queued A2A task in the same conversation.

@@ -10,7 +10,39 @@ _current = ContextVar('managed_deliveries', default=())
 _owners = WeakKeyDictionary()
 
 
-class AdmissionRejected(RuntimeError):
+# Hermes turn failure reasons with a definite, provider-side cause.
+_MODEL_FAILURES = {
+    'billing': 'model_quota_exceeded',
+    'auth': 'model_auth_failed',
+    'auth_permanent': 'model_auth_failed',
+    'model_entitlement': 'model_auth_failed',
+    'model_not_found': 'model_auth_failed',
+    'rate_limit': 'model_unavailable',
+    'upstream_rate_limit': 'model_unavailable',
+    'overloaded': 'model_unavailable',
+    'server_error': 'model_unavailable',
+}
+
+
+def model_failure(result):
+    """The failure code for a failed turn result whose model provider refused it."""
+    if not isinstance(result, dict) or not result.get('failed'):
+        return None
+    return _MODEL_FAILURES.get(result.get('failure_reason'))
+
+
+class DeliveryFailed(RuntimeError):
+    """A turn that ended with a known error; nothing is still running."""
+
+    def __init__(self, code):
+        from .managed_inbox import FAILURE_CODES
+        if code not in FAILURE_CODES:
+            raise ValueError('Unknown delivery failure')
+        super().__init__(code)
+        self.code = code
+
+
+class AdmissionRejected(DeliveryFailed):
     """A typed native refusal before any execution was admitted."""
 
     code = 'native_sender_not_authorized'
@@ -65,7 +97,7 @@ def spawn(coroutine, **kwargs):
         _owners.pop(done, None)
         error = None if done.cancelled() else done.exception()
         success = not done.cancelled() and error is None
-        rejection = error.code if isinstance(error, AdmissionRejected) else None
+        rejection = error.code if isinstance(error, DeliveryFailed) else None
         for work in owners:
             work.finish(done, success=success, rejection=rejection)
     if owners:
@@ -113,7 +145,7 @@ def adopt(previous):
         with scope(owners):
             yield
         success = True
-    except AdmissionRejected as error:
+    except DeliveryFailed as error:
         rejection = error.code
         raise
     finally:

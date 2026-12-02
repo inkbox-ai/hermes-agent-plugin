@@ -38,11 +38,11 @@ def status(adapter):
         active += sum(not task.done() for task in receiver.tasks.values())
         active += sum(not task.done() for task in receiver.outbound)
         unknown |= _uncertain(list(receiver.rows.values()))
-        if name == "_native_turns":
-            for row in receiver.rows.values():
-                for turn in row.get("turns", []):
-                    if (turn.get("error_code") == "native_sender_not_authorized"
-                            and turn.get("rejected_unix_ms", 0) > (failure or {}).get("finished_unix_ms", 0)):
-                        failure = {"event_id": None, "code": turn["error_code"], "finished_unix_ms": turn["rejected_unix_ms"]}
+        from .managed_inbox import FAILURE_CODES
+        for row in receiver.rows.values():
+            for turn in row.get("turns", []):
+                if (turn.get("error_code") in FAILURE_CODES
+                        and turn.get("rejected_unix_ms", 0) > (failure or {}).get("finished_unix_ms", 0)):
+                    failure = {"event_id": None, "code": turn["error_code"], "finished_unix_ms": turn["rejected_unix_ms"]}
     return {"ready": bool(adapter.is_connected) and not getattr(adapter, "_managed_draining", False),
             "active": active, "unknown": unknown, **({"last_delivery_failure": failure} if failure else {})}

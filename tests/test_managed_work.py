@@ -44,3 +44,40 @@ def test_actual_turn_cancellation_remains_uncertain():
         task.cancel()
         assert await work.done is False
     asyncio.run(scenario())
+
+
+def test_model_failure_maps_only_definite_provider_refusals():
+    import pytest
+    from inkbox_plugin.managed_work import DeliveryFailed, model_failure
+
+    def failed(reason):
+        return {'failed': True, 'failure_reason': reason}
+
+    assert model_failure(failed('billing')) == 'model_quota_exceeded'
+    assert model_failure(failed('auth_permanent')) == 'model_auth_failed'
+    assert model_failure(failed('model_not_found')) == 'model_auth_failed'
+    assert model_failure(failed('rate_limit')) == 'model_unavailable'
+    assert model_failure(failed('overloaded')) == 'model_unavailable'
+    assert model_failure(failed('server_error')) == 'model_unavailable'
+    assert model_failure(failed('timeout')) is None
+    assert model_failure(failed('context_overflow')) is None
+    assert model_failure({'failure_reason': 'billing'}) is None
+    assert model_failure(None) is None
+    with pytest.raises(ValueError):
+        DeliveryFailed('unlisted_code')
+
+
+def test_classified_failure_is_not_uncertain():
+    from inkbox_plugin.managed_work import DeliveryFailed
+
+    async def scenario():
+        work = DeliveryWork()
+        async def failed():
+            raise DeliveryFailed('model_unavailable')
+        with scope((work,)):
+            task = spawn(failed())
+        work.seal()
+        await asyncio.gather(task, return_exceptions=True)
+        assert await work.done is False
+        assert (work.rejection, work.uncertain) == ('model_unavailable', False)
+    asyncio.run(scenario())

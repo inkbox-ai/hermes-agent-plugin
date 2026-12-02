@@ -1083,6 +1083,9 @@ class CompanionReceiver:
             turn["state"] = ("submitted" if turn.get("preflight_failure") and turn.get("result_ready")
                              and turn["state"] not in {"cancelled", "quarantined", "uncertain"}
                              else "completed" if success else "uncertain")
+            if code := getattr(event, "_inkbox_failure_code", None):
+                # The host settled this turn as failed; nothing is left to run or replay.
+                turn.update(error_code=code, rejected_unix_ms=int(time.time() * 1000), fenced=True)
             if success:
                 for prior in row["turns"]:
                     if prior["id"] in turn.get("context_ids", []):

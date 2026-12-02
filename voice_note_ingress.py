@@ -192,7 +192,7 @@ class VoiceNoteIngress:
                     self.db.execute("UPDATE voice_note_resolution SET retry_at=? WHERE event_id=?", (time.time() + 5, event_id))
                     self.db.execute("UPDATE deliveries SET state='pending' WHERE event_id=?", (event_id,))
             else:
-                self.inbox.finish(event_id, completed=completed, rejection=rejection)
+                self.inbox.finish(event_id, completed=completed, failure=rejection)
                 if not completed and rejection is None:
                     logger.error("Voice-note admission outcome requires review before replay")
         return retry

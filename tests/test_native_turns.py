@@ -59,7 +59,9 @@ async def harness(factory, tmp_path, *, gate=None, failure=None, mode="imessage"
         await adapter.on_processing_start(event)
         if gate:
             await gate.wait()
-        if failure == "model":
+        if failure in {"model", "model_quota"}:
+            if failure == "model_quota":
+                event._inkbox_failure_code = "model_quota_exceeded"
             await adapter.on_processing_complete(event, "failure")
             return
         response = f"answer {event.message_id}"
@@ -282,6 +284,28 @@ def test_uncertain_never_replays_or_falls_back_plainly(factory, tmp_path, failur
         await settle(recovered)
         assert len(value.inputs) == 1
         assert value.adapter._reply_identity.send_imessage.call_count == (1 if failure == "send" else 0)
+        await recovered.close()
+    asyncio.run(run())
+
+
+def test_classified_model_failure_settles_without_replay_and_is_published(factory, tmp_path):
+    from inkbox_plugin.managed_lifecycle import status
+
+    async def run():
+        value = await harness(factory, tmp_path, failure="model_quota")
+        value.adapter._running = True
+        await value.queue.accept(receipt())
+        await settle(value.queue)
+        turn = next(iter(value.queue.rows.values()))["turns"][0]
+        assert turn["error_code"] == "model_quota_exceeded" and turn["fenced"]
+        observation = status(value.adapter)
+        assert observation["unknown"] is False
+        assert observation["last_delivery_failure"]["code"] == "model_quota_exceeded"
+        await value.queue.close()
+        recovered = NativeTurns(value.adapter, tmp_path / "native")
+        await recovered.start()
+        await settle(recovered)
+        assert len(value.inputs) == 1
         await recovered.close()
     asyncio.run(run())
 

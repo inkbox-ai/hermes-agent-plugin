@@ -64,4 +64,4 @@ class ManagedIngress:
                 logger.warning("Managed delivery outcome is unknown (%s)", type(error).__name__)
                 completed = False
             finally:
-                self.inbox.finish(event_id, completed=completed, rejection=rejection)
+                self.inbox.finish(event_id, completed=completed, failure=rejection)
