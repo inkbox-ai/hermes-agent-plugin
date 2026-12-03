@@ -597,6 +597,9 @@ class NativeTurns(CompanionReceiver):
                 turn["state"] = "answer_ready"
             elif turn["state"] not in {"done", "cancelled", "uncertain"}:
                 turn["state"] = "done" if success else "uncertain"
+            if code := getattr(event, "_inkbox_failure_code", None):
+                # The host settled this turn as failed; nothing is left to run or replay.
+                turn.update(error_code=code, rejected_unix_ms=int(time.time() * 1000), fenced=True)
             future = self.completions.get(turn["id"])
             if future and not future.done():
                 future.set_result(success)

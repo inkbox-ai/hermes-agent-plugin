@@ -1,4 +1,5 @@
 """Activity and admission fences for a supervised plugin."""
+from .managed_work import _MODEL_FAILURES
 
 
 def _uncertain(value):
@@ -15,13 +16,16 @@ def _uncertain(value):
 def status(adapter):
     active = int(getattr(adapter, "_managed_ingress", 0))
     unknown = False
+    unsettled = review_required = 0
     failure = None
     receiver = getattr(adapter, "_managed_receiver", None)
     if receiver is not None:
         summary = receiver.inbox.summary()
         failure = receiver.inbox.latest_failure()
         active += summary["pending"] + summary["active"]
-        unknown |= bool(summary["unknown"] or any(task.done() for task in receiver.tasks))
+        # Finished deliveries with an unknown outcome are reported apart from `unknown`; they cannot keep the agent busy.
+        unsettled, review_required = summary["unsettled"], summary["review_required"]
+        unknown |= any(task.done() for task in receiver.tasks)
     for name in ("_pending_sms_text_batch_tasks", "_a2a_admission_tasks"):
         tasks = getattr(adapter, name, {})
         if isinstance(tasks, dict):
@@ -38,11 +42,20 @@ def status(adapter):
         active += sum(not task.done() for task in receiver.tasks.values())
         active += sum(not task.done() for task in receiver.outbound)
         unknown |= _uncertain(list(receiver.rows.values()))
-        if name == "_native_turns":
-            for row in receiver.rows.values():
-                for turn in row.get("turns", []):
-                    if (turn.get("error_code") == "native_sender_not_authorized"
-                            and turn.get("rejected_unix_ms", 0) > (failure or {}).get("finished_unix_ms", 0)):
-                        failure = {"event_id": None, "code": turn["error_code"], "finished_unix_ms": turn["rejected_unix_ms"]}
+        from .managed_inbox import FAILURE_CODES
+        for row in receiver.rows.values():
+            for turn in row.get("turns", []):
+                if (turn.get("error_code") in FAILURE_CODES
+                        and turn.get("rejected_unix_ms", 0) > (failure or {}).get("finished_unix_ms", 0)):
+                    failure = {"event_id": None, "code": turn["error_code"], "finished_unix_ms": turn["rejected_unix_ms"]}
+    ordinary = getattr(adapter, "_ordinary_delivery_failure", None)
+    if ordinary and ordinary["finished_unix_ms"] > (failure or {}).get("finished_unix_ms", 0):
+        failure = ordinary
+    # A later successful agent turn means the agent has recovered from a model refusal; a sender
+    # rejection stays until it is dismissed.
+    if (failure and failure["code"] in set(_MODEL_FAILURES.values())
+            and getattr(adapter, "_last_turn_success_unix_ms", 0) > failure["finished_unix_ms"]):
+        failure = None
     return {"ready": bool(adapter.is_connected) and not getattr(adapter, "_managed_draining", False),
-            "active": active, "unknown": unknown, **({"last_delivery_failure": failure} if failure else {})}
+            "active": active, "unknown": unknown, "unsettled": unsettled, "review_required": review_required,
+            **({"last_delivery_failure": failure} if failure else {})}

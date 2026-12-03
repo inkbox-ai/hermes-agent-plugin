@@ -24,7 +24,7 @@ from inkbox_plugin.native_turns import NativeTurns
 from inkbox_plugin.native_envelope import route_for
 
 
-@pytest.mark.parametrize("mode,scenario", [(mode, "normal") for mode in ("email", "sms", "whatsapp", "imessage", "slack")] + [("whatsapp", "stop"), ("email", "recovered"), ("email", "recovered_failure"), ("sms", "group_interrupt"), ("whatsapp", "preworker"), ("whatsapp", "producer_unicode"), ("email", "long_email"), ("whatsapp", "preadmission"), ("whatsapp", "outgoing_media"), ("sms", "remote_media"), ("email", "recovered_skill"), ("email", "recovered_later_guard"), ("email", "shared_busy"), ("email", "shared_busy_failure"), ("email", "shared_busy_empty"), ("email", "shared_busy_cancel")] + [(mode, case) for mode in ("email", "whatsapp") for case in ("late_terminal", "late_inflight", "late_empty", "late_delivery")] + [("email", "shared_busy_late_terminal"), ("email", "shared_busy_late_inflight"), ("imessage", "managed_open"), ("imessage", "native_denied")])
+@pytest.mark.parametrize("mode,scenario", [(mode, "normal") for mode in ("email", "sms", "whatsapp", "imessage", "slack")] + [("whatsapp", "stop"), ("email", "recovered"), ("email", "recovered_failure"), ("sms", "group_interrupt"), ("whatsapp", "preworker"), ("whatsapp", "producer_unicode"), ("email", "long_email"), ("whatsapp", "preadmission"), ("whatsapp", "outgoing_media"), ("sms", "remote_media"), ("email", "recovered_skill"), ("email", "recovered_later_guard"), ("email", "shared_busy"), ("email", "shared_busy_failure"), ("email", "shared_busy_empty"), ("email", "shared_busy_cancel")] + [(mode, case) for mode in ("email", "whatsapp") for case in ("late_terminal", "late_inflight", "late_empty", "late_delivery")] + [("email", "shared_busy_late_terminal"), ("email", "shared_busy_late_inflight"), ("imessage", "managed_open"), ("imessage", "native_denied"), ("imessage", "model_quota"), ("whatsapp", "model_quota")])
 def test_real_authority_restores_owned_event_and_delivers_once(tmp_path, monkeypatch, mode, scenario):
     is_busy = scenario.startswith("shared_busy")
     is_late = "late_" in scenario
@@ -211,6 +211,10 @@ def test_real_authority_restores_owned_event_and_delivers_once(tmp_path, monkeyp
             started.set()
             answer = await asyncio.shield(worker.executor_task)
             execution_result.get()["result"] = {"final_response": answer, "messages": []}
+            if scenario == "model_quota":
+                execution_result.get()["result"] = {"final_response": "", "messages": [], "failed": True,
+                    "completed": False, "failure_reason": "billing", "error": "Synthetic provider refusal"}
+                return "Synthetic failure notice"
             return answer
         monkeypatch.setattr(runner, "_handle_message_with_agent", model_turn)
         source = adapter.build_source(chat_id="sample-chat", chat_type="group" if scenario == "group_interrupt" else "dm", user_id="sample-sender")
@@ -338,6 +342,15 @@ def test_real_authority_restores_owned_event_and_delivers_once(tmp_path, monkeyp
                 assert saved["state"] == "uncertain" and "answer" not in saved
                 assert not saved.get("worker_completion")
                 assert "inkbox_reply_route" in original.metadata
+                return
+            if scenario == "model_quota":
+                saved = next(iter(queue.rows.values()))["turns"][0]
+                assert saved["error_code"] == "model_quota_exceeded" and saved["fenced"]
+                assert len(executed) == 1 and [content for _, content, _ in sent] == ["Synthetic failure notice"]
+                from inkbox_plugin.managed_lifecycle import status
+                observation = status(adapter)
+                assert observation["unknown"] is False
+                assert observation["last_delivery_failure"]["code"] == "model_quota_exceeded"
                 return
             if scenario == "native_denied":
                 assert not executed and not sent

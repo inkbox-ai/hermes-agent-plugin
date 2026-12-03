@@ -261,6 +261,14 @@ logger = logging.getLogger(__name__)
 _host_final_reply = ContextVar("inkbox_host_final_reply", default=None)
 
 
+# The saved action is the caller's structured request; a live transcript can mishear the same words.
+_POST_CALL_BODY_RULE = (
+    "If an open post-call action's details contain the message body, send exactly "
+    "those details. Use the transcript only to find a body the action does not "
+    "contain, and never prefer transcript wording over the action's details. Do not "
+    "replace the body with an acknowledgment, summary, or generic follow-up."
+)
+
 class _ExpectedTunnelIdleFilter(logging.Filter):
     """Drop the SDK's per-slot warning for a normal idle intake timeout."""
 
@@ -357,6 +365,22 @@ def _positive_sms_clauses(
         if not _TRANSCRIPT_NEGATED_SMS_ACTION.search(clause)
         and any(pattern.search(clause) for pattern in patterns)
     ]
+
+
+def _load_turn_outcomes(path: Path) -> Tuple[int, Optional[Dict[str, Any]]]:
+    """The last successful turn time and the latest plain-turn refusal saved by a previous run."""
+    try:
+        saved = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return 0, None
+    success = saved.get("last_turn_success_unix_ms") if isinstance(saved, dict) else None
+    failure = saved.get("ordinary_delivery_failure") if isinstance(saved, dict) else None
+    if not isinstance(success, int):
+        success = 0
+    if not (isinstance(failure, dict) and isinstance(failure.get("code"), str)
+            and isinstance(failure.get("finished_unix_ms"), int)):
+        failure = None
+    return success, failure
 
 
 def _write_private_json_atomic(path: Path, value: Any) -> None:
@@ -1667,6 +1691,33 @@ _ADMIN_NOTICE_METADATA_TYPES: frozenset = frozenset({
 })
 
 
+# Hermes reports a model provider refusal to the chat itself (a status line and
+# then the turn's final reply), quoting the provider's error. A correspondent
+# gets one short apology instead.
+MODEL_FAILURE_REPLY = "Sorry, I hit an error while working on that and had to stop. Try sending it again."
+_MODEL_FAILURE_REPLY_WINDOW_SECONDS = 120.0
+_HOST_MODEL_FAILURE_RE = re.compile(
+    r"^(?:\W*(?:billing or credits exhausted\s*[:\u2014-]"
+    r"|provider reported usage/credit exhaustion\b"
+    r"|[^\n]{0,80}?\brejected your (?:api key|sign-in), so the model can't be reached\."
+    r"|[^\n]{0,80}?\brejected the request and retrying won't help\. pick another model with /model"
+    r"|model '[^'\n]{1,200}' isn't available on [^\n]{1,80}?\. pick a different model with /model"
+    r"|[^\n]{0,80}?\b(?:rate-limited every one of \d+ attempts|reported it was overloaded on all \d+ attempts"
+    r"|returned a server error on all \d+ attempts|didn't respond in time on any of \d+ attempts"
+    r"|didn't answer after \d+ attempts|is rate-limiting requests right now)"
+    r" \u2014 [^\n]*hermes fallback add)"
+    # Status lines Hermes posts as the turn fails.
+    r"|\u274c\s*(?:[^\n]{0,80}?\brejected the request and retrying won't help:"
+    r"|rate limited after \d+ (?:attempt|retries)\b|api failed after \d+ retries\b))",
+    re.IGNORECASE,
+)
+
+
+def _is_host_model_failure(content: str) -> bool:
+    """True for Hermes's own report of a model provider refusal."""
+    return bool(_HOST_MODEL_FAILURE_RE.match((content or "").lstrip().lstrip(chr(0xFEFF))))
+
+
 def _is_hermes_admin_notice(
     content: str,
     metadata: Optional[Dict[str, Any]] = None,
@@ -2512,6 +2563,8 @@ class InkboxAdapter(BasePlatformAdapter):
             "inkbox_hosted_call_completions.json"
         )
         self._hosted_call_registry_owner = uuid.uuid4().hex
+        self._turn_outcomes_path = _inkbox_state_path().with_name("inkbox_turn_outcomes.json")
+        self._last_turn_success_unix_ms, self._ordinary_delivery_failure = _load_turn_outcomes(self._turn_outcomes_path)
         response_mode(self, "group_reply_mode")
         response_mode(self, "companion_response_mode")
         self._companion: Optional[CompanionReceiver] = None
@@ -3671,6 +3724,21 @@ class InkboxAdapter(BasePlatformAdapter):
 
         if str(chat_id).startswith("a2a:"):
             return await self._send_a2a_reply(chat_id, content)
+
+        if _is_host_model_failure(content):
+            replied = getattr(self, "_model_failure_replies", None)
+            if replied is None:
+                replied = self._model_failure_replies = {}
+            now = time.monotonic()
+            for key, at in list(replied.items()):
+                if now - at > _MODEL_FAILURE_REPLY_WINDOW_SECONDS:
+                    replied.pop(key, None)
+            if str(chat_id) in replied:
+                logger.info("[Inkbox] Suppressed a repeated model failure notice for chat %s", chat_id)
+                self._stop_imessage_typing_for_chat(chat_id)
+                return SendResult(success=True, message_id="suppressed-model-failure-notice")
+            replied[str(chat_id)] = now
+            content = MODEL_FAILURE_REPLY
 
         native = getattr(self, "_native_turns", None)
         if native is not None and reply_to:
@@ -5308,9 +5376,7 @@ class InkboxAdapter(BasePlatformAdapter):
             "Call inkbox_send_sms exactly once with `to` set to the exact "
             f"authoritative remote number `{remote_phone}` and `text` set to "
             "the still-needed SMS body from the SMS-only context below.",
-            "If the caller supplied an exact message body in the action or "
-            "transcript, copy it verbatim. Do not replace it with an "
-            "acknowledgment, summary, or generic follow-up.",
+            _POST_CALL_BODY_RULE,
             "Do not use conversationId, another recipient, or plain prose. "
             "Do not reply [SILENT] or skip the tool in this correction turn. "
             "Do not execute any non-SMS post-call action. Stop after the tool result.",
@@ -6297,6 +6363,18 @@ class InkboxAdapter(BasePlatformAdapter):
                 data=data,
             )
 
+    def _save_turn_outcomes(self) -> None:
+        """Keep the hosted failure warning's inputs across a restart; only a hosted agent reports them."""
+        if getattr(self, "_managed_receiver", None) is None:
+            return
+        try:
+            _write_private_json_atomic(self._turn_outcomes_path, {
+                "last_turn_success_unix_ms": self._last_turn_success_unix_ms,
+                "ordinary_delivery_failure": self._ordinary_delivery_failure,
+            })
+        except OSError as exc:
+            logger.warning("[Inkbox] Could not save turn outcomes: %s", exc)
+
     async def on_processing_complete(
         self,
         event: MessageEvent,
@@ -6315,10 +6393,19 @@ class InkboxAdapter(BasePlatformAdapter):
                 journal.complete(str(event.source.chat_id), str(event.message_id))
             else:
                 journal.release(str(event.source.chat_id), str(event.message_id))
+        if (str(getattr(outcome, "value", outcome)).lower() == "success"
+                and not getattr(event, "_inkbox_failure_code", None) and not getattr(actual, "_inkbox_failure_code", None)):
+            # A refused turn whose error reply was delivered also reports success; only one without a failure code counts.
+            self._last_turn_success_unix_ms = int(time.time() * 1000)
+            self._save_turn_outcomes()
         if getattr(self, "_companion", None) is not None and self._companion.processing(event, outcome):
             return
         if getattr(self, "_native_turns", None) is not None and self._native_turns.processing(actual, outcome):
             return
+        if code := getattr(event, "_inkbox_failure_code", None):
+            # A plain email or text turn settles on admission; its refusal is published by status.
+            self._ordinary_delivery_failure = {"event_id": None, "code": code, "finished_unix_ms": int(time.time() * 1000)}
+            self._save_turn_outcomes()
         chat_id = str(event.source.chat_id)
         hosted = self._hosted_call_processing_data(event)
         if hosted is not None:
@@ -9117,9 +9204,7 @@ class InkboxAdapter(BasePlatformAdapter):
                 f"remote number `{escaped_remote}` and `text` set to the "
                 "requested SMS body. Do not use conversationId for this "
                 "post-call send.",
-                "If the caller supplied an exact message body in the action or "
-                "transcript, copy it verbatim. Do not replace it with an "
-                "acknowledgment, summary, or generic follow-up.",
+                _POST_CALL_BODY_RULE,
                 "The SMS commitment is complete only after inkbox_send_sms "
                 "returns a success payload with `ok: true`. Plain text is not "
                 "a send and does not complete the commitment.",
@@ -9989,9 +10074,7 @@ class InkboxAdapter(BasePlatformAdapter):
             "Do not merely say still-needed actions are impossible. If an email, "
             "SMS, note, or contact update is still needed and enough recipient/"
             "content info is present, perform it.",
-            "If the caller supplied an exact message body in the action or "
-            "transcript, copy it verbatim. Do not replace it with an "
-            "acknowledgment, summary, or generic follow-up.",
+            _POST_CALL_BODY_RULE,
             "Do NOT send a confirmation follow-up after successful work unless the "
             "caller explicitly requested one. Only if required information is "
             "missing, ask the caller for the missing information. Try SMS first; "

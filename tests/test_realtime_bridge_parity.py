@@ -839,6 +839,7 @@ def test_adapter_realtime_post_call_actions_enqueues_without_auto_skill():
     assert "voice_post_call_actions" in events[0].text
     assert "Email Dima after the call" in events[0].text
     assert "execute only the actions that are still needed" in events[0].text
+    assert "never prefer transcript wording over the action's details" in events[0].text
     assert "In-call Hermes consult results" in events[0].text
     assert "Email sent to Dima." in events[0].text
     assert "Full live-call transcript" in events[0].text

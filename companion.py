@@ -627,7 +627,7 @@ class CompanionReceiver:
                 self.active.pop(event.source.chat_id, None)
                 self.completions.pop(turn["id"], None)
                 monitor.cancel()
-                await self._activity(row, turn, "completed")
+                await self._activity(row, turn, "failed" if turn.get("error_code") else "completed")
                 row.pop("retry_attempt", None)
         except asyncio.CancelledError:
             for current in row["turns"]:
@@ -1083,6 +1083,13 @@ class CompanionReceiver:
             turn["state"] = ("submitted" if turn.get("preflight_failure") and turn.get("result_ready")
                              and turn["state"] not in {"cancelled", "quarantined", "uncertain"}
                              else "completed" if success else "uncertain")
+            if code := getattr(event, "_inkbox_failure_code", None):
+                # The host settled this turn as failed; nothing is left to run or replay.
+                turn.update(error_code=code, rejected_unix_ms=int(time.time() * 1000), fenced=True)
+                if not success:
+                    turn["state"] = "quarantined"
+                    if turn["phase"] == "initialization" and row["state"] == "ready":
+                        row["state"] = "initialized"
             if success:
                 for prior in row["turns"]:
                     if prior["id"] in turn.get("context_ids", []):

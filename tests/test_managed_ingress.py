@@ -129,7 +129,7 @@ def test_proven_pre_execution_denial_settles_without_replay_or_drain_pin(tmp_pat
             receiver.start()
             for _ in range(20):
                 await asyncio.sleep(0)
-            assert receiver.inbox.summary() == {'pending': 0, 'active': 0, 'unknown': 0, 'review_required': 0}
+            assert receiver.inbox.summary() == {'pending': 0, 'active': 0, 'in_flight': 0, 'unsettled': 0, 'unknown': 0, 'review_required': 0}
             observation = status(adapter)
             assert observation['active'] == 0 and observation['unknown'] is False
             assert observation['last_delivery_failure']['code'] == 'native_sender_not_authorized'
@@ -137,6 +137,66 @@ def test_proven_pre_execution_denial_settles_without_replay_or_drain_pin(tmp_pat
             assert receiver.inbox.accept(value)['state'] == 'unknown'
             assert receiver.inbox.claim() is None
             assert calls == ['denied']
+        finally:
+            await receiver.close()
+    asyncio.run(scenario())
+
+
+def test_classified_model_failure_settles_and_publishes_its_code(tmp_path, monkeypatch):
+    from inkbox_plugin.managed_work import DeliveryFailed
+    from inkbox_plugin.managed_lifecycle import status
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    async def scenario():
+        async def turn():
+            raise DeliveryFailed('model_quota_exceeded')
+        async def route(*_):
+            spawn(turn())
+            return web.Response(status=200)
+        adapter = SimpleNamespace(_base_url='https://api.example.test', _identity_id='example',
+            _route_inkbox_event=route, is_connected=True)
+        activation = str(uuid4())
+        receiver = ManagedIngress(adapter, activation)
+        adapter._managed_receiver = receiver
+        try:
+            value = envelope(activation)
+            receiver.inbox.accept(value)
+            receiver.start()
+            for _ in range(20):
+                await asyncio.sleep(0)
+            summary = receiver.inbox.summary()
+            assert (summary['in_flight'], summary['unsettled'], summary['unknown']) == (0, 0, 0)
+            observation = status(adapter)
+            assert observation['unknown'] is False
+            assert observation['last_delivery_failure']['code'] == 'model_quota_exceeded'
+            assert receiver.inbox.claim() is None
+        finally:
+            await receiver.close()
+    asyncio.run(scenario())
+
+
+def test_unclassified_failure_is_reported_unsettled_not_unknown(tmp_path, monkeypatch):
+    from inkbox_plugin.managed_lifecycle import status
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    async def scenario():
+        async def turn():
+            raise RuntimeError('turn ended without a classified cause')
+        async def route(*_):
+            spawn(turn())
+            return web.Response(status=200)
+        adapter = SimpleNamespace(_base_url='https://api.example.test', _identity_id='example',
+            _route_inkbox_event=route, is_connected=True)
+        activation = str(uuid4())
+        receiver = ManagedIngress(adapter, activation)
+        adapter._managed_receiver = receiver
+        try:
+            receiver.inbox.accept(envelope(activation))
+            receiver.start()
+            for _ in range(20):
+                await asyncio.sleep(0)
+            observation = status(adapter)
+            assert (observation['unknown'], observation['active']) == (False, 0)
+            assert (observation['unsettled'], observation['review_required']) == (1, 0)
+            assert 'last_delivery_failure' not in observation
         finally:
             await receiver.close()
     asyncio.run(scenario())

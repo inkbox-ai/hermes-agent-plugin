@@ -428,6 +428,7 @@ def bind_execution(adapter, event):
 
 
 def _watch_receipt(adapter, authority, admission_id, original, *, plain_voice=False):
+    original._inkbox_admission_id = admission_id
     if getattr(getattr(original, "_inkbox_execution_event", original), "_inkbox_producer_completed", False):
         return
     tasks = getattr(adapter, "_inkbox_receipt_tasks", None)
@@ -486,10 +487,27 @@ def _watch_receipt(adapter, authority, admission_id, original, *, plain_voice=Fa
     task.add_done_callback(adapter._background_tasks.discard)
 
 
+def _model_failure(adapter, event):
+    """The failure code of a settled native turn that a model provider refused."""
+    admission_id = getattr(event, "_inkbox_admission_id", None)
+    if admission_id is None:
+        return None
+    from .managed_work import model_failure
+    try:
+        from gateway.session_authorities import active_authority
+        from gateway.session_results import admission_result
+        owner = getattr(adapter, "gateway_runner", None) or getattr(adapter._message_handler, "__self__", None)
+        stored = admission_result(active_authority(owner).db, admission_id)
+    except Exception:  # noqa: BLE001
+        return None
+    return model_failure((stored or {}).get("result"))
+
+
 async def complete(adapter, event, outcome):
     if getattr(event, "_inkbox_producer_completed", False):
         return
     event._inkbox_producer_completed = True
+    event._inkbox_failure_code = _model_failure(adapter, event)
     binding = getattr(event, "_inkbox_receipt_task", None)
     observer = binding[1]() if binding is not None and binding[0]() is event else None
     if observer is not None and observer is not asyncio.current_task():

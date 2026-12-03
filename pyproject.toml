@@ -1,13 +1,13 @@
 [project]
 name = "hermes-agent-plugin"
-version = "0.2.42"
+version = "0.2.43"
 description = "Inkbox platform plugin for Hermes Agent"
 # Inkbox requires Python 3.11 or newer.
 requires-python = ">=3.11"
 dependencies = [
   "aiohttp>=3.9",
   "audioop-lts>=0.2.1; python_version >= '3.13'",
-  "inkbox>=0.7.41,<1.0.0",
+  "inkbox>=0.7.44,<1.0.0",
   "segno>=1.5",
 ]
 
@@ -34,6 +34,3 @@ line-length = 125
 testpaths = ["tests"]
 addopts = ["--import-mode=importlib"]
 markers = ["expects_live_call: allow expected calls to proceed until test teardown"]
-
-[tool.uv.sources]
-inkbox = { git = "https://github.com/inkbox-ai/inkbox.git", rev = "dbcc15ccd2304e6104e6dd5286155d923698294e", subdirectory = "sdk/python" }
