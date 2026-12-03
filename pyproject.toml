@@ -34,7 +34,3 @@ line-length = 125
 testpaths = ["tests"]
 addopts = ["--import-mode=importlib"]
 markers = ["expects_live_call: allow expected calls to proceed until test teardown"]
-
-[tool.uv.sources]
-# Replaced by the released inkbox 0.7.44 before merge.
-inkbox = { git = "https://github.com/inkbox-ai/inkbox.git", rev = "e8284a8c3b730c43a27a232d6d60e737985e3722", subdirectory = "sdk/python" }
