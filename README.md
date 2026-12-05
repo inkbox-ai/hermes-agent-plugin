@@ -775,6 +775,12 @@ in backticks, followed by a colon and space: `` `0.0.0`: PR title ``.
 - Post-call actions: Realtime and Voice AI calls dispatch one reconciled
   post-call turn for the main Hermes agent after hangup.
 - Identity-aware calls: call prompts include agent handle/mailbox/phone/tunnel and known caller contact metadata.
+- Computer events: `computer.*` events (created, started, stopped, paused,
+  resumed, failed, deleted) run a turn in one `computer:<computer_id>` session
+  per computer, apart from every contact. The turn names the event, computer,
+  state and failure category; its reply is not delivered. The plugin does not
+  subscribe to these events itself; a hosted agent receives the ones selected
+  in its triggers.
 
 ## Recommended Configuration
 
