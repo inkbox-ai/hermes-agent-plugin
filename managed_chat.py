@@ -37,9 +37,9 @@ def failure_code(value):
             if isinstance(item, dict) and (code := failure_code(item)):
                 return code
             if isinstance(item, str) and len(item) <= 8192:
-                match = re.fullmatch(r"unexpected status [0-9]+ [^:]+: ([a-z_]+)(?:, url:.*)?", item)
-                if match and match[1] in allowed:
-                    return match[1]
+                match = re.fullmatch(r"unexpected status [0-9]+ [^:]+: ([a-z][a-z_ ]*[a-z])(?:, url:.*)?", item)
+                if match and (code := match[1].replace(" ", "_")) in allowed:
+                    return code
                 body = re.sub(r"^Error code: [0-9]+ - ", "", item)
                 try:
                     parsed = json.loads(body)

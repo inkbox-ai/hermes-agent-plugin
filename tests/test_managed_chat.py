@@ -414,3 +414,6 @@ def test_model_failure_classification_requires_native_error_evidence():
 
     assert failure_code({"error": "Error code: 401 - {'error': {'code': 'model_key_invalid'}}"}) == "model_key_invalid"
     assert failure_code({"error": "An unrelated message mentioning model_key_invalid"}) is None
+    url = ", url: http://127.0.0.1:8080/v1/responses"
+    assert failure_code({"message": "unexpected status 403 Forbidden: model key invalid" + url}) == "model_key_invalid"
+    assert failure_code({"message": "unexpected status 403 Forbidden: access denied" + url}) is None
