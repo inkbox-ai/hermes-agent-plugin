@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.44 (unreleased)
+
+- A managed chat turn refused with a spaced model error message, such as `model key invalid`, now reports that code (for example `model_key_invalid`) instead of a generic failure.
+- Handle `computer.created`, `computer.started`, `computer.stopped`, `computer.paused`, `computer.resumed`, `computer.failed`, and `computer.deleted` events, from a webhook subscription or as hosted deliveries. Each event runs a turn in one `computer:<computer_id>` session per computer, so repeat events for a computer share history and never enter a contact's conversation. The turn shows the event, computer id, state, failure category when present, and event time; its reply is not delivered. A redelivered event runs once. Previously a hosted computer event was misrouted as an incoming call, and a webhook one was ignored or treated as an external event.
+
 ## 0.2.43 (unreleased)
 
 - Settle a hosted turn that the model provider refused as a known failure instead of an unknown outcome. Hermes failure reasons map to `model_quota_exceeded` (billing or credit), `model_auth_failed` (authentication, permission, or model access), and `model_unavailable` (rate limits, overload, and server errors that remain after Hermes' own retries). The turn is not replayed, does not hold its conversation or keep the agent busy, and its code is published as `last_delivery_failure`. Any other failure still leaves the outcome unknown. `native_sender_not_authorized` is unchanged.
