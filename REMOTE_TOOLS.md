@@ -7,6 +7,11 @@ native session, turn and call identity, retain a durable continuation before
 execution, and recheck current authorization when retrying. An expired uncertain
 operation is not converted into a new send.
 
+`INKBOX_REMOTE_TOOLS_EXCLUDE` takes a comma-separated list of remote tool names
+to leave out of the catalog. Excluded tools are not registered, along with any
+compatibility name for them, and a call to one is refused. Unset or empty keeps
+the full catalog.
+
 Admin and unclaimed credentials retain their supported local setup and tools.
 An unknown credential type or failed authority check cannot authorize remote tools.
 Existing configuration, unrelated tool connections and conversation history remain

@@ -8,9 +8,12 @@ import os
 from pathlib import Path
 
 from .managed_inbox import ManagedInbox
-from .managed_work import DeliveryWork, scope
+from .managed_work import DeliveryWork, describe, scope
 
 logger = logging.getLogger(__name__)
+
+# Delays before attempts 2-5 of a delivery that failed before the agent accepted it.
+RETRY_DELAYS = (5, 15, 30, 60)
 
 
 class ManagedIngress:
@@ -41,12 +44,17 @@ class ManagedIngress:
             event_id, payload = claimed
             completed = False
             rejection = None
+            work = None
+            status = None
+            failure = None
+            retry = False
             try:
                 async with asyncio.timeout(86400):
                     failure_handler = getattr(self.gateway, '_record_companion_delivery_failure', None)
-                    failure = failure_handler(payload) if failure_handler else None
-                    if failure is not None:
-                        completed = 200 <= failure.status < 300
+                    recorded = failure_handler(payload) if failure_handler else None
+                    if recorded is not None:
+                        status = recorded.status
+                        completed = 200 <= status < 300
                     elif payload.get('companion') is not None:
                         await self.gateway._companion.accept(payload)
                         completed = True
@@ -55,13 +63,52 @@ class ManagedIngress:
                         with scope((work,)):
                             response = await self.gateway._route_inkbox_event(payload['event_type'], payload)
                         work.seal()
-                        completed = 200 <= response.status < 300 and await work.done
+                        status = response.status
+                        if 200 <= status < 300:
+                            completed = await work.done
+                            retry = not completed and work.uncertain and not work.admitted and work.rejection is None
+                        else:
+                            # Nothing was handed to the agent, so the delivery can run again.
+                            retry = not work.spawned
                         if not completed and not work.uncertain:
                             rejection = work.rejection
             except asyncio.CancelledError:
                 raise
             except Exception as error:  # noqa: BLE001
-                logger.warning("Managed delivery outcome is unknown (%s)", type(error).__name__)
+                failure = error
                 completed = False
+                retry = work is not None and not work.parts and not work.admitted and work.rejection is None
             finally:
-                self.inbox.finish(event_id, completed=completed, failure=rejection)
+                if completed:
+                    self.inbox.finish(event_id, completed=True)
+                else:
+                    self.settle(event_id, work, status, failure, rejection, retry)
+
+    def settle(self, event_id, work, status, failure, rejection, retry):
+        attempt = int((self.inbox.diagnostics(event_id) or {}).get('attempt') or 0) + 1
+        diagnostics = {'attempt': attempt, 'admitted': bool(work and work.admitted)}
+        if status is not None:
+            diagnostics['http_status'] = status
+        error = describe(failure) if failure is not None else work and work.error
+        if error:
+            diagnostics['stage'] = 'route' if failure is not None else 'handler'
+            diagnostics['error'] = error
+        elif status is not None and not 200 <= status < 300:
+            diagnostics['stage'] = 'route'
+        if rejection is None:
+            logger.warning("[Inkbox] Managed delivery %s failed (%s; status %s, admitted %s, attempt %d)",
+                           event_id, _summary(error), status, diagnostics['admitted'], attempt)
+        if retry and attempt <= len(RETRY_DELAYS):
+            for key in work.keys:
+                self.gateway._dedup_rollback(key)
+            self.inbox.defer(event_id, delay_seconds=RETRY_DELAYS[attempt - 1], diagnostics=diagnostics)
+        elif retry:
+            self.inbox.finish(event_id, completed=False, failure='native_dispatch_failed', diagnostics=diagnostics)
+        else:
+            self.inbox.finish(event_id, completed=False, failure=rejection, diagnostics=diagnostics)
+
+
+def _summary(error):
+    if not error:
+        return 'no error'
+    return f"{error['type']}: {error['message']} at {error.get('frame', 'unknown')}"

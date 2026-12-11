@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.45 (unreleased)
+
+- Retry a managed delivery that fails before Hermes accepts its turn, instead of leaving its outcome unknown. This covers a route that refuses the event without starting a turn, a receiver that is still starting, and a turn that fails before the host accepts it. The delivery runs again after 5, 15, 30 and 60 seconds; after five failed attempts it is settled as `native_dispatch_failed` and published as `last_delivery_failure`. A failure after Hermes accepted the turn is still left unknown and never retried. A batch of text messages counts as accepted once any of its messages is.
+- A retried delivery is no longer answered as a duplicate. An iMessage or webhook event refused because the receiver was still starting no longer marks its message as seen, and a retried managed delivery releases the message keys it recorded.
+- Record why a managed delivery failed: the exception type, a message of at most 200 characters with quoted text, addresses, phone numbers, links and long tokens removed, the raising file and line, the response status, the attempt number, and whether the turn was accepted. The same details, without message content, replace the exception class name in the inbound dispatch failure log.
+- Add `INKBOX_REMOTE_TOOLS_EXCLUDE`, a comma-separated list of remote Inkbox tool names to leave out of the agent's tool catalog. An excluded tool is not registered, and a call to it is refused. Unset or empty keeps the full catalog.
+- Require Inkbox SDK 0.7.54; the setup wizard installs and checks for it.
+
 ## 0.2.44 (unreleased)
 
 - A managed chat turn refused with a spaced model error message, such as `model key invalid`, now reports that code (for example `model_key_invalid`) instead of a generic failure.

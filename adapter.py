@@ -1851,6 +1851,11 @@ def _identity_email_addresses(identity: Any) -> set[str]:
     }
 
 
+def _receiver_starting(response: Any) -> bool:
+    """A refusal before admission; the event must stay deliverable, not deduplicated."""
+    return callable(getattr(response, "get", None)) and bool(response.get("native_receiver_starting"))
+
+
 def _mail_agent_identity_matches(
     envelope: Dict[str, Any],
     from_address: str,
@@ -4592,6 +4597,9 @@ class InkboxAdapter(BasePlatformAdapter):
         except Exception:
             self._dedup_rollback(dedup_id)
             raise
+        if _receiver_starting(response):
+            self._dedup_rollback(dedup_id)
+            return response
         self._dedup_commit(dedup_id)
         return response
 
@@ -4904,10 +4912,13 @@ class InkboxAdapter(BasePlatformAdapter):
         self._prune_dedup_ids()
         self._inflight_request_ids.pop(request_id, None)
         self._seen_request_ids[request_id] = time.time()
+        managed_work.remember(request_id)
 
     def _dedup_rollback(self, request_id: str) -> None:
         if request_id:
+            self._prune_dedup_ids()
             self._inflight_request_ids.pop(request_id, None)
+            self._seen_request_ids.pop(request_id, None)
 
     def _is_duplicate(self, request_id: str) -> bool:
         if self._dedup_begin(request_id):
@@ -7511,8 +7522,9 @@ class InkboxAdapter(BasePlatformAdapter):
             return
 
         prior_task = self._pending_sms_text_batch_tasks.get(key)
+        # The flush only builds the merged turn; the turn it starts reports its own admission.
         self._pending_sms_text_batch_tasks[key] = managed_work.replace(
-            self._flush_sms_text_batch_after_delay(key), prior_task
+            self._flush_sms_text_batch_after_delay(key), prior_task, admitted=lambda: False
         )
 
     async def _flush_sms_text_batch_after_delay(self, key: str) -> None:
@@ -8481,7 +8493,7 @@ class InkboxAdapter(BasePlatformAdapter):
         except Exception:
             self._dedup_rollback(event_key)
             raise
-        if saved_voice_note and response.get("native_receiver_starting"):
+        if _receiver_starting(response):
             self._dedup_rollback(event_key)
             return response
         self._dedup_commit(event_key)
@@ -10631,6 +10643,7 @@ class InkboxAdapter(BasePlatformAdapter):
         token = reply_route.set(route)
         lane = None
         lane_key = None
+        accepted = lambda: getattr(event, "_gateway_accepted", None) is True  # noqa: E731
         try:
             if (route and event.source.chat_type == "group" and not control and hasattr(self, "_active_sessions")
                     and not (isinstance(event.raw_message, dict) and event.raw_message.get("_inkbox_companion_turn"))):
@@ -10638,10 +10651,10 @@ class InkboxAdapter(BasePlatformAdapter):
                 if not hasattr(self, "_group_dispatch_lanes"):
                     self._group_dispatch_lanes = {}
                 lane = self._group_dispatch_lanes.setdefault(lane_key, {"lock": asyncio.Lock(), "tasks": {}})
-                task = managed_work.spawn(self._dispatch_group_event(event, lane_key, lane))
+                task = managed_work.spawn(self._dispatch_group_event(event, lane_key, lane), admitted=accepted)
                 lane["tasks"][task] = event
             else:
-                task = managed_work.spawn(self.handle_message(event))
+                task = managed_work.spawn(self.handle_message(event), admitted=accepted)
         finally:
             reply_route.reset(token)
         self._background_tasks.add(task)
@@ -10656,7 +10669,9 @@ class InkboxAdapter(BasePlatformAdapter):
             # queued receipt cancelled before it reached handle_message.
             error = None if done.cancelled() else done.exception()
             if error is not None:
-                logger.error("[Inkbox] Inbound dispatch failed (%s)", type(error).__name__)
+                detail = managed_work.describe(error)
+                logger.error("[Inkbox] Inbound dispatch failed (%s: %s at %s; admitted %s)", detail["type"],
+                             detail["message"], detail.get("frame", "unknown"), accepted())
             failed = done.cancelled() or error is not None
             if route and (getattr(event, "_gateway_accepted", None) is False or
                           (failed and not getattr(event, "_gateway_accepted", False))):
