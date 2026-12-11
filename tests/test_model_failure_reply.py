@@ -84,3 +84,93 @@ def test_refusal_sends_one_generic_reply(monkeypatch):
     assert first.success and second.success
     assert second.message_id == "suppressed-model-failure-notice"
     assert sent == [MODEL_FAILURE_REPLY]
+
+
+def _email_adapter(monkeypatch, sent):
+    async def inline(func, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    identity = types.SimpleNamespace(reply_all_email=lambda message_id, **kwargs: (
+        sent.append(kwargs["body_text"]) or types.SimpleNamespace(id="msg-out")))
+    monkeypatch.setattr(adapter_mod.asyncio, "to_thread", inline)
+    adapter = object.__new__(InkboxAdapter)
+    adapter.platform = types.SimpleNamespace(value="inkbox")
+    adapter._identity_handle = "agent"
+    adapter._inkbox = types.SimpleNamespace(get_identity=lambda _handle: identity)
+    adapter._active_call_ws = {}
+    adapter._voice_recently_closed = {}
+    adapter._last_inbound_modality = {"email:thread-1": "email"}
+    adapter._last_inbound_imessage = {}
+    adapter._last_inbound_email = {"email:thread-1": {
+        "subject": "Question", "rfc_message_id": "<in@example.com>",
+        "stored_message_id": "stored-1", "from_address": "person@example.com",
+    }}
+    return adapter
+
+
+def _provider_error(status, code, reason, message):
+    # The OpenAI client's exception text, as Hermes quotes it.
+    return (f"Error code: {status} - {{'error': {{'message': '{message}', 'type': '{code}', "
+            f"'code': '{code}', 'reason': '{reason}', 'request_id': 'req-synthetic'}}}}")
+
+
+REFUSALS = {
+    "included_credits_unavailable": "OpenAI rejected the request and retrying won't help. Pick another model with /model,"
+    " or check the details in `~/.hermes/logs/agent.log`.\n\nProvider said: "
+    + _provider_error(402, "payment_required", "included_credits_unavailable", "payment required: included_credits_unavailable"),
+    "included_credits_exhausted": "❌ OpenAI rejected the request and retrying won't help: "
+    + _provider_error(402, "payment_required", "included_credits_exhausted", "payment required: included_credits_exhausted"),
+    "spending_limit_reached": "Billing or credits exhausted: "
+    + _provider_error(402, "payment_required", "spending_limit_reached", "payment required: spending_limit_reached"),
+    "model_capacity_reserved": "OpenAI rate-limited every one of 3 attempts \u2014 it looks temporarily unavailable. Wait a"
+    " minute and send /retry, or switch models with /model. To avoid this in future, add a backup provider with"
+    " `hermes fallback add`.\n\nProvider said: "
+    + _provider_error(429, "capacity_reserved", "model_capacity_reserved", "model capacity reserved: model_capacity_reserved"),
+    "customer_model_key_rejected": "OpenAI rejected your API key, so the model can't be reached. Update it in Settings,"
+    " or run `hermes setup` in a terminal.\n\nProvider said: "
+    + _provider_error(401, "model_key_invalid", "customer_model_key_rejected", "model key invalid: customer_model_key_rejected"),
+}
+
+
+@pytest.mark.parametrize("reason", sorted(REFUSALS))
+def test_account_refusal_sends_the_sdk_reply(monkeypatch, reason):
+    from inkbox.model_refusals import MODEL_REFUSAL_REPLIES
+
+    sent = []
+    adapter = _email_adapter(monkeypatch, sent)
+    assert _is_host_model_failure(REFUSALS[reason])
+    result = asyncio.run(adapter.send("email:thread-1", REFUSALS[reason]))
+    assert result.success
+    assert sent == [MODEL_REFUSAL_REPLIES[reason]]
+
+
+@pytest.mark.parametrize("content", [
+    "OpenAI rate-limited every one of 3 attempts \u2014 it looks temporarily unavailable. Wait a minute and send /retry,"
+    " or switch models with /model. To avoid this in future, add a backup provider with `hermes fallback add`."
+    "\n\nProvider said: Error code: 429 - {'error': {'message': 'Rate limit reached', 'type': 'rate_limit_error'}}",
+    "OpenAI returned a server error on all 3 attempts \u2014 it looks temporarily unavailable. To avoid this in future,"
+    " add a backup provider with `hermes fallback add`.\n\nProvider said: Error code: 503 - {'error': {'message':"
+    " 'upstream unavailable', 'type': 'server_error'}}",
+    "❌ OpenAI rejected the request and retrying won't help: "
+    + _provider_error(402, "payment_required", "some_new_reason", "payment required: some_new_reason"),
+])
+def test_other_refusals_send_the_generic_reply_without_provider_text(monkeypatch, content):
+    sent = []
+    adapter = _email_adapter(monkeypatch, sent)
+    assert asyncio.run(adapter.send("email:thread-1", content)).success
+    assert sent == [MODEL_FAILURE_REPLY]
+
+
+def test_a2a_refusal_replies_without_provider_text():
+    from inkbox.model_refusals import MODEL_REFUSAL_REPLIES
+
+    replies = []
+    adapter = object.__new__(InkboxAdapter)
+
+    async def a2a_reply(chat_id, content):
+        replies.append(content)
+        return types.SimpleNamespace(success=True)
+
+    adapter._send_a2a_reply = a2a_reply
+    asyncio.run(adapter.send("a2a:caller", REFUSALS["spending_limit_reached"]))
+    assert replies == [MODEL_REFUSAL_REPLIES["spending_limit_reached"]]

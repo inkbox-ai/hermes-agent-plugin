@@ -124,3 +124,17 @@ def test_batch_admission_counts_once_any_part_is_admitted():
         assert await work.done is False
         assert work.admitted and work.uncertain and work.spawned == 2
     asyncio.run(scenario())
+
+
+def test_account_refusal_without_a_mapped_reason_keeps_a_coarse_code():
+    from inkbox_plugin.managed_work import model_failure
+
+    def failed(reason, error):
+        return {'failed': True, 'failure_reason': reason, 'error': error}
+
+    key = "Error code: 401 - {'error': {'code': 'model_key_invalid', 'reason': 'customer_model_key_rejected'}}"
+    capacity = "Error code: 409 - {'error': {'message': 'model capacity reserved: model_capacity_reserved'}}"
+    assert model_failure(failed('unknown', key)) == 'model_auth_failed'
+    assert model_failure(failed('unknown', capacity)) == 'model_quota_exceeded'
+    assert model_failure(failed('rate_limit', capacity)) == 'model_unavailable'
+    assert model_failure(failed('unknown', 'payment required: some_new_reason')) is None

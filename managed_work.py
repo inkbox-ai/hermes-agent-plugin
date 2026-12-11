@@ -31,7 +31,13 @@ def model_failure(result):
     """The failure code for a failed turn result whose model provider refused it."""
     if not isinstance(result, dict) or not result.get('failed'):
         return None
-    return _MODEL_FAILURES.get(result.get('failure_reason'))
+    code = _MODEL_FAILURES.get(result.get('failure_reason'))
+    if code is None:
+        from inkbox.model_refusals import refusal_reason
+        reason = refusal_reason(str(result.get('error') or ''))
+        if reason:
+            code = 'model_auth_failed' if reason == 'customer_model_key_rejected' else 'model_quota_exceeded'
+    return code
 
 
 class DeliveryFailed(RuntimeError):

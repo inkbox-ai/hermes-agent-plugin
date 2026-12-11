@@ -1698,7 +1698,7 @@ _ADMIN_NOTICE_METADATA_TYPES: frozenset = frozenset({
 
 # Hermes reports a model provider refusal to the chat itself (a status line and
 # then the turn's final reply), quoting the provider's error. A correspondent
-# gets one short apology instead.
+# gets one short reply instead.
 MODEL_FAILURE_REPLY = "Sorry, I hit an error while working on that and had to stop. Try sending it again."
 _MODEL_FAILURE_REPLY_WINDOW_SECONDS = 120.0
 _HOST_MODEL_FAILURE_RE = re.compile(
@@ -3732,9 +3732,6 @@ class InkboxAdapter(BasePlatformAdapter):
                 self._stop_imessage_typing_for_chat(chat_id)
                 return SendResult(success=True, message_id="suppressed-admin-notice")
 
-        if str(chat_id).startswith("a2a:"):
-            return await self._send_a2a_reply(chat_id, content)
-
         if _is_host_model_failure(content):
             replied = getattr(self, "_model_failure_replies", None)
             if replied is None:
@@ -3748,7 +3745,12 @@ class InkboxAdapter(BasePlatformAdapter):
                 self._stop_imessage_typing_for_chat(chat_id)
                 return SendResult(success=True, message_id="suppressed-model-failure-notice")
             replied[str(chat_id)] = now
-            content = MODEL_FAILURE_REPLY
+            from inkbox.model_refusals import refusal_reply
+            # An account refusal gets the reply that says how to fix it; never the provider's text.
+            content = refusal_reply(content) or MODEL_FAILURE_REPLY
+
+        if str(chat_id).startswith("a2a:"):
+            return await self._send_a2a_reply(chat_id, content)
 
         native = getattr(self, "_native_turns", None)
         if native is not None and reply_to:
