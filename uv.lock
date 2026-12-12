@@ -560,7 +560,7 @@ test = [
 requires-dist = [
     { name = "aiohttp", specifier = ">=3.9" },
     { name = "audioop-lts", marker = "python_full_version >= '3.13'", specifier = ">=0.2.1" },
-    { name = "inkbox", git = "https://github.com/inkbox-ai/inkbox.git?subdirectory=sdk%2Fpython&rev=79409bb0b02970aa1fde26552122d41b618255d8" },
+    { name = "inkbox", specifier = ">=0.7.54,<1.0.0" },
     { name = "pytest", marker = "extra == 'test'", specifier = ">=8" },
     { name = "ruff", marker = "extra == 'test'", specifier = ">=0.11.0,<0.16" },
     { name = "segno", specifier = ">=1.5" },
@@ -634,7 +634,7 @@ wheels = [
 [[package]]
 name = "inkbox"
 version = "0.7.54"
-source = { git = "https://github.com/inkbox-ai/inkbox.git?subdirectory=sdk%2Fpython&rev=79409bb0b02970aa1fde26552122d41b618255d8#79409bb0b02970aa1fde26552122d41b618255d8" }
+source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "argon2-cffi" },
     { name = "certifi" },
@@ -644,6 +644,10 @@ dependencies = [
     { name = "httpx" },
     { name = "jsonschema" },
     { name = "referencing" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/7b/de/a99c4b6b31b0729e82ceac6b07fa28565c212304527bc6d774e036c70e68/inkbox-0.7.54.tar.gz", hash = "sha256:eaf4c585f41579e225d621cb3ff4d412826d465089a11b805a0b9fb6345119f4", size = 638889, upload-time = "2026-12-12T23:26:42.468Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/39/8e/081558ede3b3b2aaab03e1d7473d3a5e5c1af56f7691f90c58a66a1c5ff9/inkbox-0.7.54-py3-none-any.whl", hash = "sha256:493b0ef7629812fe8a491c3d7e646c6e17b8d6c862d099306e3f04b2c64a7220", size = 398784, upload-time = "2026-12-12T23:26:41.014Z" },
 ]
 
 [[package]]
