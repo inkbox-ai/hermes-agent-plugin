@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
 import threading
 import time
 from copy import deepcopy
@@ -14,6 +15,11 @@ from .config import inkbox_client_kwargs, inkbox_state_path, read_runtime_config
 from .remote_compat import COMPATIBILITY_NAMES, compatibility_arguments
 
 logger = logging.getLogger(__name__)
+
+
+def excluded_tools():
+    """Remote tool names withheld by ``INKBOX_REMOTE_TOOLS_EXCLUDE`` (comma-separated)."""
+    return frozenset(name.strip() for name in os.getenv("INKBOX_REMOTE_TOOLS_EXCLUDE", "").split(",") if name.strip())
 
 
 class RemoteTools:
@@ -57,6 +63,8 @@ class RemoteTools:
 
         from . import terminal_reply
 
+        excluded = excluded_tools()
+        catalog = [tool for tool in catalog if tool["name"] not in excluded]
         if not self.compatibility:
             self.compatibility = {
                 name: registry.get_entry(name) for name in COMPATIBILITY_NAMES if registry.get_entry(name) is not None
@@ -161,7 +169,8 @@ class RemoteTools:
                     raise RuntimeError("The native host did not supply a stable tool-call identity")
                 key = tuple(values[:2])
                 turn = self.turns.get(key)
-                if turn is None or turn[0] is None or name not in turn[1]:
+                if (turn is None or turn[0] is None or name not in turn[1]
+                        or COMPATIBILITY_NAMES.get(name, name) in excluded_tools()):
                     raise RuntimeError("The tool is unavailable for this native turn")
 
                 def validate():

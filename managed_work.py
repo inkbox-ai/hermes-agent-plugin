@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import re
+import traceback
 from contextlib import contextmanager
 from contextvars import ContextVar
 from weakref import WeakKeyDictionary
@@ -28,7 +31,13 @@ def model_failure(result):
     """The failure code for a failed turn result whose model provider refused it."""
     if not isinstance(result, dict) or not result.get('failed'):
         return None
-    return _MODEL_FAILURES.get(result.get('failure_reason'))
+    code = _MODEL_FAILURES.get(result.get('failure_reason'))
+    if code is None:
+        from inkbox.model_refusals import refusal_reason
+        reason = refusal_reason(str(result.get('error') or ''))
+        if reason:
+            code = 'model_auth_failed' if reason == 'customer_model_key_rejected' else 'model_quota_exceeded'
+    return code
 
 
 class DeliveryFailed(RuntimeError):
@@ -48,12 +57,30 @@ class AdmissionRejected(DeliveryFailed):
     code = 'native_sender_not_authorized'
 
 
+# Exception text can quote message content or contact details; keep only its shape.
+_SCRUB = re.compile(r"""'[^']*'|"[^"]*"|\S+@\S+|\w+://\S+|\+?\d[\d\s().-]{5,}\d|[A-Za-z0-9_\-]{24,}""")
+
+
+def describe(error):
+    """A bounded description of an exception that carries no message content."""
+    frames = traceback.extract_tb(error.__traceback__)
+    message = ' '.join(_SCRUB.sub('<redacted>', str(error)).split())
+    detail = {'type': type(error).__name__, 'message': message[:200]}
+    if frames:
+        detail['frame'] = f'{os.path.basename(frames[-1].filename)}:{frames[-1].lineno}'
+    return detail
+
+
 class DeliveryWork:
     def __init__(self):
         self.parts = set()
+        self.spawned = 0
         self.failed = False
         self.uncertain = False
         self.rejection = None
+        self.admitted = False
+        self.error = None
+        self.keys = set()
         self.sealed = False
         self.done = asyncio.get_running_loop().create_future()
 
@@ -61,11 +88,15 @@ class DeliveryWork:
         if self.done.done():
             raise RuntimeError('Delivery work was already completed')
         self.parts.add(part)
+        self.spawned += 1
 
-    def finish(self, part, *, success, rejection=None):
+    def finish(self, part, *, success, rejection=None, admitted=True, error=None):
         self.failed |= not success
         self.uncertain |= not success and rejection is None
         self.rejection = rejection or self.rejection
+        self.admitted |= admitted
+        if error is not None and self.error is None:
+            self.error = describe(error)
         self.parts.discard(part)
         self.check()
 
@@ -87,7 +118,18 @@ def scope(work):
         _current.reset(token)
 
 
-def spawn(coroutine, **kwargs):
+def remember(key):
+    """Record a dedupe key committed for the current deliveries, so a retry can release it."""
+    for work in _current.get():
+        work.keys.add(key)
+
+
+def spawn(coroutine, *, admitted=None, **kwargs):
+    """Track a task on the current deliveries.
+
+    ``admitted`` reports whether the native agent accepted the event; without
+    it, a finished part is assumed admitted, so its failure is never retried.
+    """
     task = asyncio.create_task(coroutine, **kwargs)
     owners = list(_current.get())
     _owners[task] = owners
@@ -98,8 +140,9 @@ def spawn(coroutine, **kwargs):
         error = None if done.cancelled() else done.exception()
         success = not done.cancelled() and error is None
         rejection = error.code if isinstance(error, DeliveryFailed) else None
+        accepted = done.cancelled() or admitted is None or bool(admitted())
         for work in owners:
-            work.finish(done, success=success, rejection=rejection)
+            work.finish(done, success=success, rejection=rejection, admitted=accepted, error=error)
     if owners:
         task.add_done_callback(finished)
     return task
@@ -121,10 +164,10 @@ def _take(task):
     return transferred
 
 
-def replace(coroutine, previous):
+def replace(coroutine, previous, *, admitted=None):
     owners = tuple(dict.fromkeys((*_current.get(), *_take(previous))))
     with scope(owners):
-        task = spawn(coroutine)
+        task = spawn(coroutine, admitted=admitted)
     if previous is not None and not previous.done():
         previous.cancel()
     return task
@@ -141,6 +184,7 @@ def adopt(previous):
         work.add(part)
     success = False
     rejection = None
+    failure = None
     try:
         with scope(owners):
             yield
@@ -148,6 +192,10 @@ def adopt(previous):
     except DeliveryFailed as error:
         rejection = error.code
         raise
+    except Exception as error:
+        failure = error
+        raise
     finally:
+        # Work here only prepares a turn; the turn it starts is tracked as its own part.
         for work in owners:
-            work.finish(part, success=success, rejection=rejection)
+            work.finish(part, success=success, rejection=rejection, admitted=False, error=failure)

@@ -1,13 +1,16 @@
 name: inkbox
 label: Inkbox
 kind: platform
-version: 0.2.44
+version: 0.2.45
 description: Inkbox email, SMS/MMS, iMessage, voice, and A2A platform plugin for Hermes Agent.
 author: Inkbox
 requires_env: []
 optional_env:
   - name: INKBOX_TOOL_MODE
     description: "Tool registration: plugin (default) or native_mcp for a host-managed communications catalog."
+    secret: false
+  - name: INKBOX_REMOTE_TOOLS_EXCLUDE
+    description: "Comma-separated remote Inkbox tool names to leave out of the agent's tool catalog (default: none)."
     secret: false
   - name: INKBOX_SLACK_ENABLED
     description: "Enable Slack messaging (default false)."

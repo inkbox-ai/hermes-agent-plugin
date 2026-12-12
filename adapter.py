@@ -1698,7 +1698,7 @@ _ADMIN_NOTICE_METADATA_TYPES: frozenset = frozenset({
 
 # Hermes reports a model provider refusal to the chat itself (a status line and
 # then the turn's final reply), quoting the provider's error. A correspondent
-# gets one short apology instead.
+# gets one short reply instead.
 MODEL_FAILURE_REPLY = "Sorry, I hit an error while working on that and had to stop. Try sending it again."
 _MODEL_FAILURE_REPLY_WINDOW_SECONDS = 120.0
 _HOST_MODEL_FAILURE_RE = re.compile(
@@ -1849,6 +1849,11 @@ def _identity_email_addresses(identity: Any) -> set[str]:
         )
         if addr
     }
+
+
+def _receiver_starting(response: Any) -> bool:
+    """A refusal before admission; the event must stay deliverable, not deduplicated."""
+    return callable(getattr(response, "get", None)) and bool(response.get("native_receiver_starting"))
 
 
 def _mail_agent_identity_matches(
@@ -3727,9 +3732,6 @@ class InkboxAdapter(BasePlatformAdapter):
                 self._stop_imessage_typing_for_chat(chat_id)
                 return SendResult(success=True, message_id="suppressed-admin-notice")
 
-        if str(chat_id).startswith("a2a:"):
-            return await self._send_a2a_reply(chat_id, content)
-
         if _is_host_model_failure(content):
             replied = getattr(self, "_model_failure_replies", None)
             if replied is None:
@@ -3743,7 +3745,19 @@ class InkboxAdapter(BasePlatformAdapter):
                 self._stop_imessage_typing_for_chat(chat_id)
                 return SendResult(success=True, message_id="suppressed-model-failure-notice")
             replied[str(chat_id)] = now
-            content = MODEL_FAILURE_REPLY
+            from inkbox.model_refusals import refusal_reply
+            # An account refusal gets the reply that says how to fix it; never the provider's text.
+            refusal = refusal_reply(content)
+            if str(chat_id).startswith("a2a:"):
+                # A2A replies need an explicit outcome, so the refused task fails with that text.
+                task_id = self._a2a_current_task(str(chat_id))
+                if task_id:
+                    await self._fail_a2a_turn(str(chat_id), task_id, text=refusal or _A2A_TURN_FAILED_REASON)
+                return SendResult(success=True, message_id="a2a-model-failure")
+            content = refusal or MODEL_FAILURE_REPLY
+
+        if str(chat_id).startswith("a2a:"):
+            return await self._send_a2a_reply(chat_id, content)
 
         native = getattr(self, "_native_turns", None)
         if native is not None and reply_to:
@@ -4592,6 +4606,9 @@ class InkboxAdapter(BasePlatformAdapter):
         except Exception:
             self._dedup_rollback(dedup_id)
             raise
+        if _receiver_starting(response):
+            self._dedup_rollback(dedup_id)
+            return response
         self._dedup_commit(dedup_id)
         return response
 
@@ -4904,10 +4921,13 @@ class InkboxAdapter(BasePlatformAdapter):
         self._prune_dedup_ids()
         self._inflight_request_ids.pop(request_id, None)
         self._seen_request_ids[request_id] = time.time()
+        managed_work.remember(request_id)
 
     def _dedup_rollback(self, request_id: str) -> None:
         if request_id:
+            self._prune_dedup_ids()
             self._inflight_request_ids.pop(request_id, None)
+            self._seen_request_ids.pop(request_id, None)
 
     def _is_duplicate(self, request_id: str) -> bool:
         if self._dedup_begin(request_id):
@@ -6557,7 +6577,13 @@ class InkboxAdapter(BasePlatformAdapter):
             self._a2a_events_by_chat.pop(chat_id, None)
             self._a2a_active_chats.discard(chat_id)
 
-    async def _fail_a2a_turn(self, chat_id: str, task_id: str) -> None:
+    def _a2a_current_task(self, chat_id: str) -> str:
+        queue = self._a2a_tasks_by_chat.get(chat_id) or []
+        session_id = self._a2a_session_by_chat.get(chat_id)
+        context = read_a2a_turn_context(session_id) if session_id else None
+        return (str(context.get("task_id") or "") if context else "") or (queue[0] if queue else "")
+
+    async def _fail_a2a_turn(self, chat_id: str, task_id: str, text: str = _A2A_TURN_FAILED_REASON) -> None:
         """Settle a task whose turn failed without an explicit outcome."""
         queue = self._a2a_tasks_by_chat.get(chat_id) or []
         if task_id not in queue:
@@ -6586,7 +6612,7 @@ class InkboxAdapter(BasePlatformAdapter):
                     identity.a2a_reply,
                     task_id,
                     intent="fail",
-                    text=_A2A_TURN_FAILED_REASON,
+                    text=text,
                 )
                 outcome = "failed"
                 break
@@ -7511,8 +7537,9 @@ class InkboxAdapter(BasePlatformAdapter):
             return
 
         prior_task = self._pending_sms_text_batch_tasks.get(key)
+        # The flush only builds the merged turn; the turn it starts reports its own admission.
         self._pending_sms_text_batch_tasks[key] = managed_work.replace(
-            self._flush_sms_text_batch_after_delay(key), prior_task
+            self._flush_sms_text_batch_after_delay(key), prior_task, admitted=lambda: False
         )
 
     async def _flush_sms_text_batch_after_delay(self, key: str) -> None:
@@ -8481,7 +8508,7 @@ class InkboxAdapter(BasePlatformAdapter):
         except Exception:
             self._dedup_rollback(event_key)
             raise
-        if saved_voice_note and response.get("native_receiver_starting"):
+        if _receiver_starting(response):
             self._dedup_rollback(event_key)
             return response
         self._dedup_commit(event_key)
@@ -9339,6 +9366,27 @@ class InkboxAdapter(BasePlatformAdapter):
         )
         return web.Response(status=200, text="ok")
 
+    def _caller_authorized(self, user_id: str, remote_phone_number: Optional[str]) -> bool:
+        """Whether Hermes authorization admits an inbound caller, keyed as the call's voice turns are.
+
+        Only an ``INKBOX_ALLOWED_USERS`` allowlist restricts calls; the caller's
+        phone number is also accepted as an allowlist entry.
+        """
+        if not os.getenv("INKBOX_ALLOWED_USERS", "").strip():
+            return True
+        owner = getattr(self, "gateway_runner", None) or getattr(getattr(self, "_message_handler", None), "__self__", None)
+        check = getattr(owner, "_is_user_authorized", None)
+        if not callable(check):
+            logger.warning("[Inkbox] Hermes authorization is unavailable; the call is not restricted")
+            return True
+        try:
+            from .slack import authorize_sender
+            source = self.build_source(chat_id=user_id, chat_type="dm", user_id=user_id, user_id_alt=remote_phone_number)
+            return authorize_sender(check, source, [remote_phone_number] if remote_phone_number else [])
+        except Exception as exc:
+            logger.warning("[Inkbox] Hermes authorization failed (%s); the call is not restricted", type(exc).__name__)
+            return True
+
     async def _on_incoming_call(self, envelope: Dict[str, Any]) -> "web.Response":
         """Answer the call and return the WS URL Inkbox should connect to.
 
@@ -9354,6 +9402,9 @@ class InkboxAdapter(BasePlatformAdapter):
         # Stash the resolved identity under the call_id so the WS handler
         # can pick it up via the ``client_websocket_url`` query string.
         call_id = envelope.get("id")
+        if not self._caller_authorized(str(contact_id or remote), remote or None):
+            logger.info("[Inkbox] Declined a call from a caller not in INKBOX_ALLOWED_USERS: call_id=%s", call_id)
+            return web.json_response({"action": "reject"})
         if call_id:
             contact_memories = self._contact_memories(
                 envelope, contact, channel="call", sender=remote
@@ -9485,6 +9536,9 @@ class InkboxAdapter(BasePlatformAdapter):
         contact_name = meta.get("contact_name") or None
         contact_label = contact_name or remote_phone_number or str(contact_id)
         direction = (meta.get("direction") or "inbound").strip().lower()
+        if direction != "outbound" and not self._caller_authorized(str(contact_id), remote_phone_number):
+            logger.info("[Inkbox] Refused a call from a caller not in INKBOX_ALLOWED_USERS: call_id=%s", call_id)
+            return web.Response(status=403, text="caller not permitted")
 
         # Direction-aware session keying:
         #   - Outbound calls (the agent placed them) collapse into the
@@ -9943,6 +9997,10 @@ class InkboxAdapter(BasePlatformAdapter):
         "let me look that up" interjection — the realtime model says "one
         moment" while it runs (see ``inkbox_realtime._dispatch_tool_call``).
         """
+        if meta.direction != "outbound" and not self._caller_authorized(meta.contact_id, meta.remote_phone_number):
+            logger.info("[Inkbox] Refused an agent consult for a caller not in INKBOX_ALLOWED_USERS: call_id=%s",
+                        meta.call_id)
+            return "You can't look that up for this caller. Apologize briefly and end the call."
         prompt_lines = [f"[inkbox:voice_call call_id={meta.call_id}]"]
         memories_block = format_contact_memories(meta.contact_memories)
         if memories_block:
@@ -10631,6 +10689,7 @@ class InkboxAdapter(BasePlatformAdapter):
         token = reply_route.set(route)
         lane = None
         lane_key = None
+        accepted = lambda: getattr(event, "_gateway_accepted", None) is True  # noqa: E731
         try:
             if (route and event.source.chat_type == "group" and not control and hasattr(self, "_active_sessions")
                     and not (isinstance(event.raw_message, dict) and event.raw_message.get("_inkbox_companion_turn"))):
@@ -10638,10 +10697,10 @@ class InkboxAdapter(BasePlatformAdapter):
                 if not hasattr(self, "_group_dispatch_lanes"):
                     self._group_dispatch_lanes = {}
                 lane = self._group_dispatch_lanes.setdefault(lane_key, {"lock": asyncio.Lock(), "tasks": {}})
-                task = managed_work.spawn(self._dispatch_group_event(event, lane_key, lane))
+                task = managed_work.spawn(self._dispatch_group_event(event, lane_key, lane), admitted=accepted)
                 lane["tasks"][task] = event
             else:
-                task = managed_work.spawn(self.handle_message(event))
+                task = managed_work.spawn(self.handle_message(event), admitted=accepted)
         finally:
             reply_route.reset(token)
         self._background_tasks.add(task)
@@ -10656,7 +10715,9 @@ class InkboxAdapter(BasePlatformAdapter):
             # queued receipt cancelled before it reached handle_message.
             error = None if done.cancelled() else done.exception()
             if error is not None:
-                logger.error("[Inkbox] Inbound dispatch failed (%s)", type(error).__name__)
+                detail = managed_work.describe(error)
+                logger.error("[Inkbox] Inbound dispatch failed (%s: %s at %s; admitted %s)", detail["type"],
+                             detail["message"], detail.get("frame", "unknown"), accepted())
             failed = done.cancelled() or error is not None
             if route and (getattr(event, "_gateway_accepted", None) is False or
                           (failed and not getattr(event, "_gateway_accepted", False))):

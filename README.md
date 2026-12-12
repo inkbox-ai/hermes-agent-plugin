@@ -223,7 +223,7 @@ diagnostics do not schedule recovery turns or copy failed output into private ch
 
 `hermes inkbox setup` walks the active Hermes install through Inkbox configuration:
 
-1. Installs or upgrades `inkbox>=0.7.44,<1.0.0` and `aiohttp>=3.9` in the Hermes Python environment when needed.
+1. Installs or upgrades `inkbox>=0.7.54,<1.0.0` and `aiohttp>=3.9` in the Hermes Python environment when needed.
 2. Authenticates to Inkbox, or starts self-signup if you do not have an API key yet.
 3. Resolves or creates the Inkbox agent identity for this Hermes gateway.
 4. Optionally provisions a local US phone number so SMS and voice are available.
@@ -244,13 +244,13 @@ The setup wizard installs dependencies into the Python environment that runs Her
 If the wizard prints a missing-SDK warning, use the exact command it prints. It will look like this:
 
 ```bash
-/path/to/hermes/venv/bin/python3 -m pip install 'inkbox>=0.7.44,<1.0.0' 'aiohttp>=3.9'
+/path/to/hermes/venv/bin/python3 -m pip install 'inkbox>=0.7.54,<1.0.0' 'aiohttp>=3.9'
 ```
 
 When `uv` is available, the wizard prefers:
 
 ```bash
-uv pip install --python /path/to/hermes/venv/bin/python3 'inkbox>=0.7.44,<1.0.0' 'aiohttp>=3.9'
+uv pip install --python /path/to/hermes/venv/bin/python3 'inkbox>=0.7.54,<1.0.0' 'aiohttp>=3.9'
 ```
 
 Do not use plain `pip install inkbox aiohttp` unless the wizard tells you to; plain `pip` may point at pyenv, Homebrew, system Python, or another virtualenv.
@@ -485,7 +485,7 @@ After the gateway starts:
 | `INKBOX_DELIVERY_MODE` | no | - | Set to `local` when events are delivered to the listener on this machine: the plugin opens no tunnel, registers no webhook URL, listens on `127.0.0.1` only, accepts bodies up to 2 MiB, and handles `inbound.received` events, writing each event to `~/.inkbox/inbound/events/<delivery_id>/` for the agent (kept 7 days). Signatures are still verified. |
 | `INKBOX_TUNNEL_NAME` | no | identity handle | Override Inkbox tunnel name. |
 | `INKBOX_HOME_CHANNEL` | no | - | Default Inkbox chat/contact id for cron or notification delivery. |
-| `INKBOX_ALLOWED_USERS` | no | - | Optional comma-separated local allowlist. Usually leave empty and use Inkbox contact rules. |
+| `INKBOX_ALLOWED_USERS` | no | - | Optional comma-separated local allowlist of contact ids or phone numbers. Inbound calls from callers not on it are declined. Usually leave empty and use Inkbox contact rules. |
 | `INKBOX_ALLOW_ALL_USERS` | no | `false` | Allow all senders admitted by Inkbox contact rules. Setup writes `true`. |
 | `INKBOX_CONTACT_MEMORIES_ENABLED` | no | `true` | Add generated memories for the matched sender or caller to inbound turns. `platforms.inkbox.contact_memories_enabled` takes precedence. |
 | `INKBOX_A2A_PROGRESS_INTERVAL_SECONDS` | no | `180` | Seconds between progress updates for an active inbound A2A task. Set to `0` to disable periodic updates. `platforms.inkbox.a2a_progress_interval_seconds` takes precedence. |
@@ -654,7 +654,7 @@ These features use the existing Hermes platform, session store, authorization, a
 | `INKBOX_IMESSAGE_THREADED_REPLIES` | `false` | Environment-only opt-in for source-anchored native replies and durable, noninterrupting iMessage follow-ups. |
 | `INKBOX_HERMES_VAULT_KEY` | unset | Process secret used only when decrypting Vault credentials or generating TOTP. For an agent hosted by Inkbox, save it as a Secret in the identity's Env vars tab. Never pass it in chat or tool arguments. |
 
-The SDK floor is **0.7.44**. It includes Slack file upload and operation APIs, dedicated WhatsApp support, and the managed delivery inbox with failure codes. Native iMessage replies require the **0.7.13** reply/thread APIs; Slack Companion requires the **0.7.14** Companion schema. Enabling an unavailable capability produces an explicit upgrade error rather than sending an unthreaded fallback. Disabled optional features do not require their newer interfaces.
+The SDK floor is **0.7.54**. It includes Slack file upload and operation APIs, dedicated WhatsApp support, and the managed delivery inbox with failure codes, retry scheduling and delivery diagnostics. Native iMessage replies require the **0.7.13** reply/thread APIs; Slack Companion requires the **0.7.14** Companion schema. Enabling an unavailable capability produces an explicit upgrade error rather than sending an unthreaded fallback. Disabled optional features do not require their newer interfaces.
 
 ### Capability visibility and refresh
 
@@ -746,7 +746,7 @@ Scheduled full-stack CI runs once daily at **12:00 PM Pacific time** (`America/L
 
 All CI jobs that use a real Hermes host pin **v0.22.5** (`bf0203a794a07aac3ff764972ab9087baa4e4f4e`). Contract checks, native installation, the reusable canary, and live suites share this revision. The installer script is fetched from the same commit and receives an explicit commit pin. This CI pin does not change an existing user's Hermes installation.
 
-The dependency is published Inkbox SDK `>=0.7.44,<1.0.0`. The UV lockfile pins the resolved registry release. PR checks exercise published-package installations and retain separate historical compatibility lanes.
+The dependency is published Inkbox SDK `>=0.7.54,<1.0.0`. The UV lockfile pins the resolved registry release. PR checks exercise published-package installations and retain separate historical compatibility lanes.
 
 SDK versions 0.7.11–0.7.16 inspect certificate-store statistics that native platform
 verifiers may not expose. The plugin adapts only the exact known tunnel helper:
@@ -826,6 +826,8 @@ INKBOX_ALLOW_ALL_USERS=true
 
 See [Remote Inkbox tools](REMOTE_TOOLS.md) for discovery, permissions, retained local capabilities and retry behavior.
 
+Set `INKBOX_REMOTE_TOOLS_EXCLUDE` to a comma-separated list of remote tool names, such as `inkbox_text_send,inkbox_notes_list`, to leave those tools out of the catalog. An excluded tool is not registered, and a call to it is refused. Unset or empty keeps the full catalog.
+
 ### Host-managed MCP tools
 
 Set `INKBOX_TOOL_MODE=native_mcp` before loading the plugin when your host integration owns the regular communications MCP catalog. This suppresses both the plugin's remote connector and overlapping SDK tool registrations. The default, `plugin`, preserves existing registration.
@@ -841,5 +843,13 @@ Missing, stale, or unhealthy reports do not establish readiness. With
 `INKBOX_DIAGNOSTIC_CONTEXT=terminal`, the signing key is checked in the runtime
 report; the key itself is not needed in the terminal. Runtime processes still
 require their own signing key. Managed delivery does not require ordinary webhook
-subscriptions. Standalone diagnostics are unchanged. These checks do not send
+subscriptions.
+
+A managed delivery that fails before Hermes accepts it, for example because the
+receiver is still starting, runs again after 5, 15, 30 and 60 seconds. After five
+failed attempts it is settled as `native_dispatch_failed`. A failure after Hermes
+accepted the turn is never retried, because the turn may already have replied.
+Each failed delivery records the exception type, a short message with quoted text,
+addresses, numbers and links removed, the raising file and line, the response
+status, the attempt number and whether the turn was accepted. Standalone diagnostics are unchanged. These checks do not send
 messages or prove end-to-end delivery.
