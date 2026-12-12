@@ -200,3 +200,196 @@ def test_unclassified_failure_is_reported_unsettled_not_unknown(tmp_path, monkey
         finally:
             await receiver.close()
     asyncio.run(scenario())
+
+
+def _adapter_with_dedup():
+    from inkbox_plugin.adapter import InkboxAdapter
+    adapter = object.__new__(InkboxAdapter)
+    adapter._seen_request_ids, adapter._inflight_request_ids = {}, {}
+    adapter._base_url, adapter._identity_id = 'https://api.example.test', 'example'
+    return adapter
+
+
+async def _settle(receiver, event_id, predicate):
+    for _ in range(400):
+        await asyncio.sleep(0.01)
+        if predicate():
+            return
+    raise AssertionError(f'delivery {event_id} did not settle: {receiver.inbox.diagnostics(event_id)}')
+
+
+def test_pre_admission_failure_is_retried_then_settles_as_dispatch_failed(tmp_path, monkeypatch):
+    from inkbox_plugin import managed_ingress
+    from inkbox_plugin.managed_lifecycle import status
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    monkeypatch.setattr(managed_ingress, 'RETRY_DELAYS', (0, 0, 0, 0))
+    async def scenario():
+        dedup = _adapter_with_dedup()
+        adapter = SimpleNamespace(_base_url='https://api.example.test', _identity_id='example', is_connected=True,
+                                  _dedup_begin=dedup._dedup_begin, _dedup_commit=dedup._dedup_commit,
+                                  _dedup_rollback=dedup._dedup_rollback)
+        calls = []
+        async def handler():
+            raise OSError('handler unavailable for sample@example.com')
+        async def route(_kind, payload):
+            key = 'imessage:sample'
+            if adapter._dedup_begin(key):
+                calls.append('duplicate')
+                return web.Response(status=200, text='duplicate')
+            calls.append('routed')
+            spawn(handler(), admitted=lambda: False)
+            adapter._dedup_commit(key)
+            return web.Response(status=200)
+        adapter._route_inkbox_event = route
+        activation = str(uuid4())
+        receiver = ManagedIngress(adapter, activation)
+        adapter._managed_receiver = receiver
+        value = envelope(activation)
+        try:
+            receiver.inbox.accept(value)
+            receiver.start()
+            await _settle(receiver, value['id'], lambda: receiver.inbox.summary()['unsettled'] == 0 and len(calls) >= 5)
+            assert calls == ['routed'] * 5
+            diagnostics = receiver.inbox.diagnostics(value['id'])
+            assert diagnostics['attempt'] == 5 and diagnostics['admitted'] is False
+            assert diagnostics['stage'] == 'handler' and diagnostics['http_status'] == 200
+            assert diagnostics['error']['type'] == 'OSError'
+            assert 'example.com' not in diagnostics['error']['message']
+            assert status(adapter)['last_delivery_failure']['code'] == 'native_dispatch_failed'
+            assert receiver.inbox.claim() is None
+        finally:
+            await receiver.close()
+    asyncio.run(scenario())
+
+
+def test_pre_admission_failure_waits_for_its_retry_delay(tmp_path, monkeypatch):
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    async def scenario():
+        calls = []
+        async def route(*_):
+            calls.append('routed')
+            raise ConnectionError('receiver not ready')
+        adapter = SimpleNamespace(_base_url='https://api.example.test', _identity_id='example', _route_inkbox_event=route)
+        activation = str(uuid4())
+        receiver = ManagedIngress(adapter, activation)
+        value = envelope(activation)
+        try:
+            receiver.inbox.accept(value)
+            receiver.start()
+            await _settle(receiver, value['id'], lambda: receiver.inbox.diagnostics(value['id']) is not None)
+            await asyncio.sleep(0.3)
+            assert calls == ['routed']
+            assert receiver.inbox.summary()['pending'] == 1
+            assert receiver.inbox.diagnostics(value['id'])['stage'] == 'route'
+            assert receiver.inbox.claim() is None
+        finally:
+            await receiver.close()
+    asyncio.run(scenario())
+
+
+def test_post_admission_failure_stays_unknown(tmp_path, monkeypatch):
+    from inkbox_plugin import managed_ingress
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    monkeypatch.setattr(managed_ingress, 'RETRY_DELAYS', (0, 0, 0, 0))
+    async def scenario():
+        calls = []
+        async def turn():
+            raise RuntimeError('model call failed')
+        async def route(*_):
+            calls.append('routed')
+            spawn(turn(), admitted=lambda: True)
+            return web.Response(status=200)
+        adapter = SimpleNamespace(_base_url='https://api.example.test', _identity_id='example',
+                                  _route_inkbox_event=route, is_connected=True)
+        activation = str(uuid4())
+        receiver = ManagedIngress(adapter, activation)
+        value = envelope(activation)
+        try:
+            receiver.inbox.accept(value)
+            receiver.start()
+            await _settle(receiver, value['id'], lambda: receiver.inbox.diagnostics(value['id']) is not None)
+            await asyncio.sleep(0.05)
+            assert calls == ['routed']
+            assert receiver.inbox.accept(value)['state'] == 'unknown'
+            diagnostics = receiver.inbox.diagnostics(value['id'])
+            assert (diagnostics['admitted'], diagnostics['attempt'], diagnostics['error']['type']) == (True, 1, 'RuntimeError')
+        finally:
+            await receiver.close()
+    asyncio.run(scenario())
+
+
+def test_receiver_starting_is_retried_not_answered_as_duplicate(tmp_path, monkeypatch):
+    from inkbox_plugin import managed_ingress
+    from inkbox_plugin.transcription import receiver_starting
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    monkeypatch.setattr(managed_ingress, 'RETRY_DELAYS', (0, 0, 0, 0))
+    async def scenario():
+        adapter = _adapter_with_dedup()
+        adapter._native_turns = None
+        adapter._voice_note_waiting = lambda _: False
+        responses = [receiver_starting('Native iMessage receiver is not ready'), web.Response(status=200, text='ok')]
+        seen = []
+        async def once(_envelope):
+            seen.append('handled')
+            return responses.pop(0)
+        adapter._on_imessage_received_once = once
+        async def route(_kind, payload):
+            response = await adapter._on_imessage_received(payload)
+            seen.append(response.text)
+            return response
+        adapter._route_inkbox_event = route
+        activation = str(uuid4())
+        receiver = ManagedIngress(adapter, activation)
+        value = {**envelope(activation), 'event_type': 'imessage.received', 'data': {'message': {'id': 'sample-message'}}}
+        try:
+            receiver.inbox.accept(value)
+            receiver.start()
+            await _settle(receiver, value['id'], lambda: receiver.inbox.summary()['unsettled'] == 0 and not responses)
+            assert seen == ['handled', 'Native iMessage receiver is not ready', 'handled', 'ok']
+            assert receiver.inbox.accept(value)['state'] == 'completed'
+            assert receiver.inbox.diagnostics(value['id'])['http_status'] == 503
+        finally:
+            await receiver.close()
+    asyncio.run(scenario())
+
+
+def test_imessage_route_does_not_commit_a_receiver_starting_refusal():
+    from inkbox_plugin.transcription import receiver_starting
+    async def scenario():
+        adapter = _adapter_with_dedup()
+        adapter._native_turns = None
+        adapter._voice_note_waiting = lambda _: False
+        responses = [receiver_starting('Native iMessage receiver is not ready'), web.Response(status=200, text='ok')]
+        async def once(_envelope):
+            return responses.pop(0)
+        adapter._on_imessage_received_once = once
+        value = {'event_type': 'imessage.received', 'data': {'message': {'id': 'sample-message'}}}
+        assert (await adapter._on_imessage_received(value)).status == 503
+        assert (await adapter._on_imessage_received(value)).text == 'ok'
+        assert (await adapter._on_imessage_received(value)).text == 'duplicate'
+    asyncio.run(scenario())
+
+
+def test_enqueued_turn_reports_host_admission_to_its_delivery():
+    from inkbox_plugin.managed_work import DeliveryWork, scope
+    async def scenario():
+        adapter = _adapter_with_dedup()
+        adapter._background_tasks = set()
+        adapter._prepare_conversation_event = lambda _event: True
+        async def handle(event):
+            event._gateway_accepted = event.message_id == 'accepted'
+            raise RuntimeError('host failure')
+        adapter.handle_message = handle
+        outcomes = {}
+        for message_id in ('accepted', 'refused'):
+            work = DeliveryWork()
+            event = SimpleNamespace(metadata={}, raw_message={}, message_id=message_id,
+                                    source=SimpleNamespace(chat_type='dm', chat_id='sample'))
+            with scope((work,)):
+                task = await adapter._enqueue(event)
+            work.seal()
+            await asyncio.gather(task, return_exceptions=True)
+            assert await work.done is False
+            outcomes[message_id] = work.admitted
+        assert outcomes == {'accepted': True, 'refused': False}
+    asyncio.run(scenario())

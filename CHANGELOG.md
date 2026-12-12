@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.45 (unreleased)
+
+- Retry a managed delivery that fails before Hermes accepts its turn, instead of leaving its outcome unknown. This covers a route that refuses the event without starting a turn, a receiver that is still starting, and a turn that fails before the host accepts it. The delivery runs again after 5, 15, 30 and 60 seconds; after five failed attempts it is settled as `native_dispatch_failed` and published as `last_delivery_failure`. A failure after Hermes accepted the turn is still left unknown and never retried. A batch of text messages counts as accepted once any of its messages is.
+- A retried delivery is no longer answered as a duplicate. An iMessage or webhook event refused because the receiver was still starting no longer marks its message as seen, and a retried managed delivery releases the message keys it recorded.
+- Record why a managed delivery failed: the exception type, a message of at most 200 characters with quoted text, addresses, phone numbers, links and long tokens removed, the raising file and line, the response status, the attempt number, and whether the turn was accepted. The same details, without message content, replace the exception class name in the inbound dispatch failure log.
+- Add `INKBOX_REMOTE_TOOLS_EXCLUDE`, a comma-separated list of remote Inkbox tool names to leave out of the agent's tool catalog. An excluded tool is not registered, and a call to it is refused. Unset or empty keeps the full catalog.
+- When a model call is refused for an account reason, reply with the message for that reason instead of the generic apology: no payment method or model API key, an unpaid invoice, a reached spending limit, a reached usage limit, a rejected model API key, or a model provider account out of credit. The reason is read from the error Hermes reports; the provider's error text is never sent. Rate limits, outages and other refusals keep the generic apology. A refused A2A task now fails with that message, or with "The agent could not complete this task." for other refusals; previously it was left without an outcome. A refused turn whose reason Hermes did not classify is still settled with a failure code: `model_auth_failed` for a rejected key, otherwise `model_quota_exceeded`.
+- Require Inkbox SDK 0.7.54; the setup wizard installs and checks for it. Until 0.7.54 is published, the lockfile installs it from its source commit; that source entry is replaced by the published 0.7.54 before release.
+
+### Fixed
+
+- Inbound calls now honor `INKBOX_ALLOWED_USERS`. When it is set, an inbound caller that Hermes would not authorize is declined before the call is answered: the incoming-call webhook rejects the call, and a live call is refused before any greeting, speech-to-text turn or realtime session starts. An agent consult from such a call is also refused. A caller matches by contact id or phone number. Outbound calls, `INKBOX_ALLOW_ALL_USERS=true` and an unset allowlist are unchanged.
+- Thanks to Jay Joshi for the report that led to this fix.
+
 ## 0.2.44 (unreleased)
 
 - A managed chat turn refused with a spaced model error message, such as `model key invalid`, now reports that code (for example `model_key_invalid`) instead of a generic failure.

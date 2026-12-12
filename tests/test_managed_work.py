@@ -81,3 +81,61 @@ def test_classified_failure_is_not_uncertain():
         assert await work.done is False
         assert (work.rejection, work.uncertain) == ('model_unavailable', False)
     asyncio.run(scenario())
+
+
+def test_failed_part_records_admission_and_a_scrubbed_error():
+    from inkbox_plugin.managed_work import describe
+
+    async def scenario():
+        before, after = DeliveryWork(), DeliveryWork()
+        async def failed():
+            raise ValueError("no route for 'hello there' from +1 (555) 555-0100 at https://example.test/x "
+                             + 'sample@example.com ' + 'a' * 40)
+        with scope((before,)):
+            first = spawn(failed(), admitted=lambda: False)
+        with scope((after,)):
+            second = spawn(failed())
+        before.seal()
+        after.seal()
+        await asyncio.gather(first, second, return_exceptions=True)
+        assert await before.done is False and await after.done is False
+        assert (before.admitted, after.admitted) == (False, True)
+        error = before.error
+        assert error['type'] == 'ValueError' and error['frame'].startswith('test_managed_work.py:')
+        for secret in ('hello', '555', 'example', 'aaaa'):
+            assert secret not in error['message']
+        assert error['message'].startswith('no route for <redacted>')
+        try:
+            raise RuntimeError('x ' * 500)
+        except RuntimeError as long:
+            assert len(describe(long)['message']) == 200
+    asyncio.run(scenario())
+
+
+def test_batch_admission_counts_once_any_part_is_admitted():
+    async def scenario():
+        work = DeliveryWork()
+        async def failed():
+            raise RuntimeError('failed')
+        with scope((work,)):
+            tasks = [spawn(failed(), admitted=lambda: False), spawn(asyncio.sleep(0), admitted=lambda: True)]
+        work.seal()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        assert await work.done is False
+        assert work.admitted and work.uncertain and work.spawned == 2
+    asyncio.run(scenario())
+
+
+def test_account_refusal_without_a_mapped_reason_keeps_a_coarse_code():
+    from inkbox_plugin.managed_work import model_failure
+
+    def failed(reason, error):
+        return {'failed': True, 'failure_reason': reason, 'error': error}
+
+    key = "Error code: 401 - {'error': {'code': 'model_key_invalid', 'reason': 'customer_model_key_rejected'}}"
+    capacity = "Error code: 409 - {'error': {'message': 'model capacity reserved: model_capacity_reserved'}}"
+    assert model_failure(failed('unknown', key)) == 'model_auth_failed'
+    assert model_failure(failed('unknown', capacity)) == 'model_quota_exceeded'
+    assert model_failure(failed('unknown', 'payment required: customer_credits_exhausted')) == 'model_quota_exceeded'
+    assert model_failure(failed('rate_limit', capacity)) == 'model_unavailable'
+    assert model_failure(failed('unknown', 'payment required: some_new_reason')) is None
