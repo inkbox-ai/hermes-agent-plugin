@@ -485,7 +485,7 @@ After the gateway starts:
 | `INKBOX_DELIVERY_MODE` | no | - | Set to `local` when events are delivered to the listener on this machine: the plugin opens no tunnel, registers no webhook URL, listens on `127.0.0.1` only, accepts bodies up to 2 MiB, and handles `inbound.received` events, writing each event to `~/.inkbox/inbound/events/<delivery_id>/` for the agent (kept 7 days). Signatures are still verified. |
 | `INKBOX_TUNNEL_NAME` | no | identity handle | Override Inkbox tunnel name. |
 | `INKBOX_HOME_CHANNEL` | no | - | Default Inkbox chat/contact id for cron or notification delivery. |
-| `INKBOX_ALLOWED_USERS` | no | - | Optional comma-separated local allowlist. Usually leave empty and use Inkbox contact rules. |
+| `INKBOX_ALLOWED_USERS` | no | - | Optional comma-separated local allowlist of contact ids or phone numbers. Inbound calls from callers not on it are declined. Usually leave empty and use Inkbox contact rules. |
 | `INKBOX_ALLOW_ALL_USERS` | no | `false` | Allow all senders admitted by Inkbox contact rules. Setup writes `true`. |
 | `INKBOX_CONTACT_MEMORIES_ENABLED` | no | `true` | Add generated memories for the matched sender or caller to inbound turns. `platforms.inkbox.contact_memories_enabled` takes precedence. |
 | `INKBOX_A2A_PROGRESS_INTERVAL_SECONDS` | no | `180` | Seconds between progress updates for an active inbound A2A task. Set to `0` to disable periodic updates. `platforms.inkbox.a2a_progress_interval_seconds` takes precedence. |

@@ -9,6 +9,11 @@
 - When a model call is refused for an account reason, reply with the message for that reason instead of the generic apology: no payment method or model API key, an unpaid invoice, a reached spending limit, a reached usage limit, or a rejected model API key. The reason is read from the error Hermes reports; the provider's error text is never sent. Rate limits, outages and other refusals keep the generic apology. The same reply now also goes to an A2A caller, which previously received Hermes's error report. A refused turn whose reason Hermes did not classify is still settled with a failure code: `model_auth_failed` for a rejected key, otherwise `model_quota_exceeded`.
 - Require Inkbox SDK 0.7.54; the setup wizard installs and checks for it.
 
+### Fixed
+
+- Inbound calls now honor `INKBOX_ALLOWED_USERS`. When it is set, an inbound caller that Hermes would not authorize is declined before the call is answered: the incoming-call webhook rejects the call, and a live call is refused before any greeting, speech-to-text turn or realtime session starts. An agent consult from such a call is also refused. A caller matches by contact id or phone number. Outbound calls, `INKBOX_ALLOW_ALL_USERS=true` and an unset allowlist are unchanged.
+- Thanks to Jay Joshi for the report that led to this fix.
+
 ## 0.2.44 (unreleased)
 
 - A managed chat turn refused with a spaced model error message, such as `model key invalid`, now reports that code (for example `model_key_invalid`) instead of a generic failure.

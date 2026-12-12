@@ -9353,6 +9353,27 @@ class InkboxAdapter(BasePlatformAdapter):
         )
         return web.Response(status=200, text="ok")
 
+    def _caller_authorized(self, user_id: str, remote_phone_number: Optional[str]) -> bool:
+        """Whether Hermes authorization admits an inbound caller, keyed as the call's voice turns are.
+
+        Only an ``INKBOX_ALLOWED_USERS`` allowlist restricts calls; the caller's
+        phone number is also accepted as an allowlist entry.
+        """
+        if not os.getenv("INKBOX_ALLOWED_USERS", "").strip():
+            return True
+        owner = getattr(self, "gateway_runner", None) or getattr(getattr(self, "_message_handler", None), "__self__", None)
+        check = getattr(owner, "_is_user_authorized", None)
+        if not callable(check):
+            logger.warning("[Inkbox] Hermes authorization is unavailable; the call is not restricted")
+            return True
+        try:
+            from .slack import authorize_sender
+            source = self.build_source(chat_id=user_id, chat_type="dm", user_id=user_id, user_id_alt=remote_phone_number)
+            return authorize_sender(check, source, [remote_phone_number] if remote_phone_number else [])
+        except Exception as exc:
+            logger.warning("[Inkbox] Hermes authorization failed (%s); the call is not restricted", type(exc).__name__)
+            return True
+
     async def _on_incoming_call(self, envelope: Dict[str, Any]) -> "web.Response":
         """Answer the call and return the WS URL Inkbox should connect to.
 
@@ -9368,6 +9389,9 @@ class InkboxAdapter(BasePlatformAdapter):
         # Stash the resolved identity under the call_id so the WS handler
         # can pick it up via the ``client_websocket_url`` query string.
         call_id = envelope.get("id")
+        if not self._caller_authorized(str(contact_id or remote), remote or None):
+            logger.info("[Inkbox] Declined a call from a caller not in INKBOX_ALLOWED_USERS: call_id=%s", call_id)
+            return web.json_response({"action": "reject"})
         if call_id:
             contact_memories = self._contact_memories(
                 envelope, contact, channel="call", sender=remote
@@ -9499,6 +9523,9 @@ class InkboxAdapter(BasePlatformAdapter):
         contact_name = meta.get("contact_name") or None
         contact_label = contact_name or remote_phone_number or str(contact_id)
         direction = (meta.get("direction") or "inbound").strip().lower()
+        if direction != "outbound" and not self._caller_authorized(str(contact_id), remote_phone_number):
+            logger.info("[Inkbox] Refused a call from a caller not in INKBOX_ALLOWED_USERS: call_id=%s", call_id)
+            return web.Response(status=403, text="caller not permitted")
 
         # Direction-aware session keying:
         #   - Outbound calls (the agent placed them) collapse into the
@@ -9957,6 +9984,10 @@ class InkboxAdapter(BasePlatformAdapter):
         "let me look that up" interjection — the realtime model says "one
         moment" while it runs (see ``inkbox_realtime._dispatch_tool_call``).
         """
+        if meta.direction != "outbound" and not self._caller_authorized(meta.contact_id, meta.remote_phone_number):
+            logger.info("[Inkbox] Refused an agent consult for a caller not in INKBOX_ALLOWED_USERS: call_id=%s",
+                        meta.call_id)
+            return "You can't look that up for this caller. Apologize briefly and end the call."
         prompt_lines = [f"[inkbox:voice_call call_id={meta.call_id}]"]
         memories_block = format_contact_memories(meta.contact_memories)
         if memories_block:
