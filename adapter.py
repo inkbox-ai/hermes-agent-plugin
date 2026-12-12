@@ -3747,7 +3747,14 @@ class InkboxAdapter(BasePlatformAdapter):
             replied[str(chat_id)] = now
             from inkbox.model_refusals import refusal_reply
             # An account refusal gets the reply that says how to fix it; never the provider's text.
-            content = refusal_reply(content) or MODEL_FAILURE_REPLY
+            refusal = refusal_reply(content)
+            if str(chat_id).startswith("a2a:"):
+                # A2A replies need an explicit outcome, so the refused task fails with that text.
+                task_id = self._a2a_current_task(str(chat_id))
+                if task_id:
+                    await self._fail_a2a_turn(str(chat_id), task_id, text=refusal or _A2A_TURN_FAILED_REASON)
+                return SendResult(success=True, message_id="a2a-model-failure")
+            content = refusal or MODEL_FAILURE_REPLY
 
         if str(chat_id).startswith("a2a:"):
             return await self._send_a2a_reply(chat_id, content)
@@ -6570,7 +6577,13 @@ class InkboxAdapter(BasePlatformAdapter):
             self._a2a_events_by_chat.pop(chat_id, None)
             self._a2a_active_chats.discard(chat_id)
 
-    async def _fail_a2a_turn(self, chat_id: str, task_id: str) -> None:
+    def _a2a_current_task(self, chat_id: str) -> str:
+        queue = self._a2a_tasks_by_chat.get(chat_id) or []
+        session_id = self._a2a_session_by_chat.get(chat_id)
+        context = read_a2a_turn_context(session_id) if session_id else None
+        return (str(context.get("task_id") or "") if context else "") or (queue[0] if queue else "")
+
+    async def _fail_a2a_turn(self, chat_id: str, task_id: str, text: str = _A2A_TURN_FAILED_REASON) -> None:
         """Settle a task whose turn failed without an explicit outcome."""
         queue = self._a2a_tasks_by_chat.get(chat_id) or []
         if task_id not in queue:
@@ -6599,7 +6612,7 @@ class InkboxAdapter(BasePlatformAdapter):
                     identity.a2a_reply,
                     task_id,
                     intent="fail",
-                    text=_A2A_TURN_FAILED_REASON,
+                    text=text,
                 )
                 outcome = "failed"
                 break

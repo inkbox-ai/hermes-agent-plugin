@@ -129,6 +129,8 @@ REFUSALS = {
     "customer_model_key_rejected": "OpenAI rejected your API key, so the model can't be reached. Update it in Settings,"
     " or run `hermes setup` in a terminal.\n\nProvider said: "
     + _provider_error(401, "model_key_invalid", "customer_model_key_rejected", "model key invalid: customer_model_key_rejected"),
+    "customer_credits_exhausted": "\u274c OpenAI rejected the request and retrying won't help: "
+    + _provider_error(402, "payment_required", "customer_credits_exhausted", "payment required: customer_credits_exhausted"),
 }
 
 
@@ -159,18 +161,3 @@ def test_other_refusals_send_the_generic_reply_without_provider_text(monkeypatch
     adapter = _email_adapter(monkeypatch, sent)
     assert asyncio.run(adapter.send("email:thread-1", content)).success
     assert sent == [MODEL_FAILURE_REPLY]
-
-
-def test_a2a_refusal_replies_without_provider_text():
-    from inkbox.model_refusals import MODEL_REFUSAL_REPLIES
-
-    replies = []
-    adapter = object.__new__(InkboxAdapter)
-
-    async def a2a_reply(chat_id, content):
-        replies.append(content)
-        return types.SimpleNamespace(success=True)
-
-    adapter._send_a2a_reply = a2a_reply
-    asyncio.run(adapter.send("a2a:caller", REFUSALS["spending_limit_reached"]))
-    assert replies == [MODEL_REFUSAL_REPLIES["spending_limit_reached"]]

@@ -2697,3 +2697,32 @@ def test_hosted_startup_does_not_discover_unadmitted_tasks(monkeypatch):
         raise AssertionError('Hosted work must come through durable admission')
     gateway._read_a2a_registry = forbidden
     asyncio.run(gateway._catch_up_a2a_tasks())
+
+
+@pytest.mark.parametrize(("reason", "expected"), [
+    ("included_credits_unavailable", None),
+    ("customer_credits_exhausted", None),
+    ("some_new_reason", "The agent could not complete this task."),
+])
+def test_refused_a2a_turn_fails_task_with_the_refusal_text(tmp_path, reason, expected):
+    from inkbox.model_refusals import MODEL_REFUSAL_REPLIES
+
+    adapter = _adapter(tmp_path)
+    chat_id = "a2a:identity-1:context-1"
+    asyncio.run(adapter._on_a2a_event(_event()))
+    event = adapter._enqueued[0]
+    asyncio.run(adapter.on_processing_start(event))
+    receipts = len(adapter._a2a_receipts)
+    notice = ("❌ OpenAI rejected the request and retrying won't help: Error code: 402 - {'error': {"
+              f"'message': 'payment required: {reason}', 'code': 'payment_required', 'reason': '{reason}'}}}}")
+
+    result = asyncio.run(adapter.send(chat_id, notice))
+    # The host reports a delivered failure notice as a successful turn.
+    asyncio.run(adapter.on_processing_complete(event, types.SimpleNamespace(value="success")))
+
+    assert result.success is True
+    text = expected or MODEL_REFUSAL_REPLIES[reason]
+    assert adapter._a2a_receipts[receipts:] == [("task-1", {"intent": "fail", "text": text})]
+    assert adapter._a2a_tasks_by_chat[chat_id] == []
+    entry = json.loads(adapter._a2a_registry_path.read_text())["task-1:message-1"]
+    assert (entry["state"], entry["outcome"]) == ("finalized", "failed")

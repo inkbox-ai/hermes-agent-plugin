@@ -136,5 +136,6 @@ def test_account_refusal_without_a_mapped_reason_keeps_a_coarse_code():
     capacity = "Error code: 409 - {'error': {'message': 'model capacity reserved: model_capacity_reserved'}}"
     assert model_failure(failed('unknown', key)) == 'model_auth_failed'
     assert model_failure(failed('unknown', capacity)) == 'model_quota_exceeded'
+    assert model_failure(failed('unknown', 'payment required: customer_credits_exhausted')) == 'model_quota_exceeded'
     assert model_failure(failed('rate_limit', capacity)) == 'model_unavailable'
     assert model_failure(failed('unknown', 'payment required: some_new_reason')) is None

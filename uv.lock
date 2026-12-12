@@ -541,7 +541,7 @@ wheels = [
 
 [[package]]
 name = "hermes-agent-plugin"
-version = "0.2.44"
+version = "0.2.45"
 source = { virtual = "." }
 dependencies = [
     { name = "aiohttp" },
@@ -560,7 +560,7 @@ test = [
 requires-dist = [
     { name = "aiohttp", specifier = ">=3.9" },
     { name = "audioop-lts", marker = "python_full_version >= '3.13'", specifier = ">=0.2.1" },
-    { name = "inkbox", specifier = ">=0.7.44,<1.0.0" },
+    { name = "inkbox", git = "https://github.com/inkbox-ai/inkbox.git?subdirectory=sdk%2Fpython&rev=79409bb0b02970aa1fde26552122d41b618255d8" },
     { name = "pytest", marker = "extra == 'test'", specifier = ">=8" },
     { name = "ruff", marker = "extra == 'test'", specifier = ">=0.11.0,<0.16" },
     { name = "segno", specifier = ">=1.5" },
@@ -633,8 +633,8 @@ wheels = [
 
 [[package]]
 name = "inkbox"
-version = "0.7.44"
-source = { registry = "https://pypi.org/simple" }
+version = "0.7.54"
+source = { git = "https://github.com/inkbox-ai/inkbox.git?subdirectory=sdk%2Fpython&rev=79409bb0b02970aa1fde26552122d41b618255d8#79409bb0b02970aa1fde26552122d41b618255d8" }
 dependencies = [
     { name = "argon2-cffi" },
     { name = "certifi" },
@@ -644,10 +644,6 @@ dependencies = [
     { name = "httpx" },
     { name = "jsonschema" },
     { name = "referencing" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/a4/33/0e91f47422434caf237994fa63ae529898a470fafbdd8c75b9b5b6b479c6/inkbox-0.7.44.tar.gz", hash = "sha256:485067ee3d2b2b6b3f0f747cadb9a49e3cb8c6142750f24d726f3e2f1871d502", size = 609205, upload-time = "2026-12-03T04:47:03.612Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/5b/99/9097383c76c5960da8413caaacfe076382cba7dd04f903b45c0ea447bf3c/inkbox-0.7.44-py3-none-any.whl", hash = "sha256:066ae4d7a52d65ca6f7e3a7301c74599f9dc68ce05a986439ec5c0daa8173e92", size = 383163, upload-time = "2026-12-03T04:47:02.18Z" },
 ]
 
 [[package]]
