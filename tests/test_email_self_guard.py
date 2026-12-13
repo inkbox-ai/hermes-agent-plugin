@@ -224,3 +224,36 @@ def test_email_thread_session_reply_uses_stashed_sender(monkeypatch):
         "reply_to_message_id": "stored-mail-1",
         "body_text": "Reply body",
     }]
+
+
+def test_scheduled_email_recovers_only_its_own_thread_after_restart(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(adapter_mod, "_inkbox_state_path", lambda: tmp_path / "identity.json")
+    thread = "email:thread-1"
+    first = _adapter_for_self_mail_check()
+    first._conversation_state().remember(thread, "mail-in-1", {
+        "mode": "email", "chat_id": thread, "thread_id": thread,
+        "author": "Person <person@example.com>", "stored_message_id": "mail-in-1",
+    })
+    identity = Mock()
+    identity.reply_all_email.return_value = types.SimpleNamespace(id="mail-out")
+
+    async def send(handle="agent", **metadata):
+        restarted = _adapter_for_self_mail_check()
+        restarted._identity_handle = handle
+        restarted._last_inbound_email = {}
+        restarted._last_inbound_modality = {}
+        restarted._active_call_ws = {}
+        restarted._voice_recently_closed = {}
+        restarted._inkbox = Mock()
+        restarted._inkbox.get_identity.return_value = identity
+        restarted._lookup_contact_email = lambda _: None
+        return await restarted.send(thread, "Reminder", metadata=metadata)
+
+    assert not asyncio.run(send(job_id="job", thread_id="email:other")).success
+    assert not asyncio.run(send(thread_id=thread)).success
+    assert not asyncio.run(send("different-agent", job_id="job", thread_id=thread)).success
+    assert asyncio.run(send(job_id="job", thread_id=thread)).success
+    identity.reply_all_email.assert_called_once_with("mail-in-1", body_text="Reminder")
+    identity.send_email.assert_not_called()

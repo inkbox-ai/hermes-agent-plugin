@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.46 (unreleased)
+
+### Fixed
+
+- Scheduled email replies can resume in the original thread after Hermes restarts, even when the sender is not in the address book.
+
 ## 0.2.45 (unreleased)
 
 - Retry a managed delivery that fails before Hermes accepts its turn, instead of leaving its outcome unknown. This covers a route that refuses the event without starting a turn, a receiver that is still starting, and a turn that fails before the host accepts it. The delivery runs again after 5, 15, 30 and 60 seconds; after five failed attempts it is settled as `native_dispatch_failed` and published as `last_delivery_failure`. A failure after Hermes accepted the turn is still left unknown and never retried. A batch of text messages counts as accepted once any of its messages is.

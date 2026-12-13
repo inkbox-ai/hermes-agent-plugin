@@ -4147,6 +4147,17 @@ class InkboxAdapter(BasePlatformAdapter):
             recovery_target = meta.get("inkbox_recovery_target")
             if isinstance(recovery_target, dict) and recovery_target.get("mode") == "email":
                 stash = recovery_target.get("email_context") or {}
+            elif (not stash and meta.get("job_id") and str(chat_id).startswith("email:")
+                  and meta.get("thread_id", chat_id) == chat_id and not meta.get("to_email")
+                  and not meta.get("stored_message_id")):
+                # Scheduled sends can outlive the in-memory thread cache.
+                routes = self._conversation_state().row(str(chat_id))["routes"]
+                for route in reversed(routes.values()):
+                    if (route.get("mode") == "email" and route.get("chat_id") == chat_id
+                            and route.get("thread_id") == chat_id and route.get("stored_message_id")):
+                        stash = {"from_address": _normalize_email_address(route.get("author")),
+                                 "stored_message_id": route["stored_message_id"]}
+                        break
             to_addr = (meta.get("to_email") or stash.get("from_address") or "").strip()
             if not to_addr:
                 # If the chat_id already looks like an email address, use it
