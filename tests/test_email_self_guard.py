@@ -3,6 +3,8 @@ import sys
 import types
 from pathlib import Path
 
+import pytest
+
 
 ROOT = Path(__file__).resolve().parents[1]
 pkg = types.ModuleType("inkbox_plugin")
@@ -224,3 +226,46 @@ def test_email_thread_session_reply_uses_stashed_sender(monkeypatch):
         "reply_to_message_id": "stored-mail-1",
         "body_text": "Reply body",
     }]
+
+
+@pytest.mark.parametrize("chat", ["email:thread-1", "contact-1"])
+def test_scheduled_email_recovers_only_its_own_thread_after_restart(tmp_path, monkeypatch, chat):
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(adapter_mod, "_inkbox_state_path", lambda: tmp_path / "identity.json")
+    thread = "email:thread-1"
+    first = _adapter_for_self_mail_check()
+    first._conversation_state().remember(chat, "mail-in-1", {
+        "mode": "email", "chat_id": chat, "thread_id": thread,
+        "author": "Person <person@example.com>", "stored_message_id": "mail-in-1",
+    })
+    if chat == "contact-1":
+        first._conversation_state().remember(chat, "mail-in-2", {
+            "mode": "email", "chat_id": chat, "thread_id": "email:thread-2",
+            "author": "person@example.com", "stored_message_id": "mail-in-2",
+        })
+    identity = Mock()
+    identity.reply_all_email.return_value = types.SimpleNamespace(id="mail-out")
+
+    async def send(handle="agent", recent_sms=False, **metadata):
+        restarted = _adapter_for_self_mail_check()
+        restarted._identity_handle = handle
+        restarted._last_inbound_email = {}
+        restarted._last_inbound_modality = {chat: "sms"} if recent_sms else {}
+        restarted._active_call_ws = {}
+        restarted._voice_recently_closed = {}
+        restarted._inkbox = Mock()
+        restarted._inkbox.get_identity.return_value = identity
+        restarted._lookup_contact_email = lambda _: None
+        return await restarted.send(chat, "Reminder", metadata=metadata)
+
+    assert not asyncio.run(send(job_id="job", thread_id="email:other")).success
+    assert not asyncio.run(send(thread_id=thread)).success
+    assert not asyncio.run(send("different-agent", job_id="job", thread_id=thread)).success
+    assert asyncio.run(send(job_id="job", thread_id=thread)).success
+    identity.reply_all_email.assert_called_once_with("mail-in-1", body_text="Reminder")
+    if chat == "contact-1":
+        identity.reset_mock()
+        assert asyncio.run(send(job_id="job", thread_id=thread, recent_sms=True)).success
+        identity.reply_all_email.assert_called_once_with("mail-in-1", body_text="Reminder")
+    identity.send_email.assert_not_called()

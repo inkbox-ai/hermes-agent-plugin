@@ -3912,8 +3912,11 @@ class InkboxAdapter(BasePlatformAdapter):
         #      on).
         #   3. SMS if the chat target itself looks like an E.164 number.
         #   4. Email otherwise (contact UUIDs, raw email addresses).
+        scheduled_thread = meta.get("thread_id", chat_id) if meta.get("job_id") else None
         if not mode and chat_id in self._active_call_ws:
             mode = "voice"
+        if not mode and str(scheduled_thread).startswith("email:"):
+            mode = "email"
         if not mode:
             mode = self._last_inbound_modality.get(str(chat_id), "")
         if not mode:
@@ -4147,6 +4150,20 @@ class InkboxAdapter(BasePlatformAdapter):
             recovery_target = meta.get("inkbox_recovery_target")
             if isinstance(recovery_target, dict) and recovery_target.get("mode") == "email":
                 stash = recovery_target.get("email_context") or {}
+            elif (str(scheduled_thread).startswith("email:") and not meta.get("to_email")
+                  and not meta.get("stored_message_id") and (not stash or chat_id != scheduled_thread)):
+                if str(chat_id).startswith("email:") and chat_id != scheduled_thread:
+                    return SendResult(success=False, error="Scheduled email thread does not match the chat")
+                # Scheduled sends can outlive the in-memory thread cache.
+                routes = self._conversation_state().row(str(chat_id))["routes"]
+                for route in reversed(routes.values()):
+                    if (route.get("mode") == "email" and route.get("chat_id") == chat_id
+                            and route.get("thread_id") == scheduled_thread and route.get("stored_message_id")):
+                        stash = {"from_address": _normalize_email_address(route.get("author")),
+                                 "stored_message_id": route["stored_message_id"]}
+                        break
+                else:
+                    return SendResult(success=False, error="Scheduled email thread has no saved reply route")
             to_addr = (meta.get("to_email") or stash.get("from_address") or "").strip()
             if not to_addr:
                 # If the chat_id already looks like an email address, use it
