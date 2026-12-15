@@ -132,7 +132,13 @@ except ImportError as error:
     _dependency_import_failure("inkbox", error)
     Inkbox = None  # type: ignore[assignment]
     verify_webhook = None  # type: ignore[assignment]
-    InkboxAPIError = Exception  # type: ignore[assignment,misc]
+
+    class InkboxAPIError(Exception):  # type: ignore[no-redef]
+        def __init__(self, status_code: int | None = None, detail: object = None, *args: object) -> None:
+            self.status_code = status_code
+            self.detail = detail
+            super().__init__(status_code, detail, *args)
+
     INKBOX_AVAILABLE = False
 
 try:
