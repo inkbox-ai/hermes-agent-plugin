@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.47 (unreleased)
+
+### Fixed
+
+- Scheduled text results can return to the original WhatsApp group after a restart. Each execution rechecks the group and uses its own stable send key.
+
 ## 0.2.46 (unreleased)
 
 ### Fixed
