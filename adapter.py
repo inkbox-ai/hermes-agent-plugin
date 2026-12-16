@@ -2746,6 +2746,8 @@ class InkboxAdapter(BasePlatformAdapter):
 
         try:
             await self._start_companion()
+            from . import scheduled_whatsapp
+            scheduled_whatsapp.install()
             if not os.getenv("INKBOX_HOSTED_ACTIVATION_ID"):
                 self._ordinary_voice_note_receiver().start()
         except Exception:
@@ -3708,6 +3710,16 @@ class InkboxAdapter(BasePlatformAdapter):
         these are CLI chatter that never belongs in a real user's email or
         SMS thread.  See ``_is_hermes_admin_notice`` for the prefix list.
         """
+        from . import scheduled_whatsapp
+        scheduled = metadata or {}
+        if "job_id" in scheduled and scheduled_whatsapp.whatsapp_route(chat_id, scheduled.get("thread_id")):
+            if (content or "").strip().upper() == "[SILENT]":
+                return SendResult(success=True, message_id="suppressed-silent-marker")
+            if reply_to or _is_host_model_failure(content) or _is_hermes_admin_notice(content, scheduled):
+                return SendResult(success=False, error="Invalid scheduled WhatsApp result",
+                                  raw_response={"inkbox_no_retry": True})
+            return await scheduled_whatsapp.send(self, chat_id, content, scheduled)
+
         origin = reply_route.get()
         if origin and origin.get("chat_id") == str(chat_id):
             metadata = {**(metadata or {}), **origin}
@@ -10779,6 +10791,9 @@ async def send_inkbox_direct(
     Mirrors the ``_send_*_direct`` helpers used by the other platforms for
     cron delivery and ``send_message`` calls outside an active gateway.
     """
+    from .scheduled_whatsapp import whatsapp_route
+    if whatsapp_route(chat_id, thread_id):
+        return {"error": "WhatsApp delivery requires the authorized gateway"}
     if not INKBOX_AVAILABLE:
         return {
             "error": "Inkbox SDK not installed. Run: pip install inkbox",
