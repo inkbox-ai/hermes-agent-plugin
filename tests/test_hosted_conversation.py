@@ -40,9 +40,10 @@ def test_execution_must_match_before_catalog_or_turn():
             asyncio.run(hosted.run_isolated(envelope, **{**bindings(envelope), key: "wrong"},
                                             broker=broker, run_turn=AsyncMock()))
         broker.assert_not_called()
-    envelope["event_type"] = "a2a.sent_task.updated"
-    with pytest.raises(ValueError):
-        asyncio.run(hosted.run_isolated(envelope, **bindings(envelope), broker=AsyncMock(), run_turn=AsyncMock()))
+    for kind in ("a2a.sent_task.updated", "schedule.fired", "inbound.received"):
+        envelope["event_type"] = kind
+        with pytest.raises(ValueError):
+            asyncio.run(hosted.run_isolated(envelope, **bindings(envelope), broker=AsyncMock(), run_turn=AsyncMock()))
 
 
 def test_task_operations_are_bound_and_stable():
@@ -70,7 +71,9 @@ def test_isolated_limited_catalog_and_budget():
         "history", "mcp_calendar", "schedule", "private_reply", "task_reply", "mcp", "contact_edit")]})
 
     async def run(request, invoke):
-        assert request["tools"] == ["history", "mcp_calendar", "private_reply", "schedule"]
+        assert request["tools"] == ["history", "mcp_calendar", "private_reply"]
+        with pytest.raises(PermissionError):
+            await invoke("bad", "schedule", {})
         assert "omitted" in request["context"]
         assert "Friday" not in request["context"]
         assert request["live"]["data"] == envelope["data"]
@@ -125,7 +128,7 @@ def test_persistent_provider_copy_only(known_count, monkeypatch):
     with hosted.delivery(adapter, envelope) as live:
         msg = NS(raw_message=live, source=NS(chat_type="dm"), metadata={})
         hosted.attach(adapter, msg)
-    assert all(value not in json.dumps(vars(msg), default=str) for value in ("FACT", "OTHER", "MEMORY"))
+    assert all(value not in json.dumps(vars(msg), default=str) for value in ("FACT", "OTHER", "MEMORY", "Friday"))
     rows = [{"role": "user", "message_id": item["id"], "content": item["text"]}
             for item in bundle["history"][:known_count]]
     wire = {"messages": [*rows, {"role": "user", "content": "Book?"}]}
@@ -170,15 +173,17 @@ def test_managed_inbox_reopen_without_optional_context(tmp_path):
     path = tmp_path / "inbox.db"
     inbox = ManagedInbox(path, bundle["activation_id"])
     try:
-        receipt = inbox.accept(hosted.without_enrichment(envelope))
-        assert inbox.accept(hosted.without_enrichment(envelope)) == receipt
+        adapter = NS(_managed_receiver=NS(inbox=inbox))
+        receipt = hosted.admit(adapter, envelope)
+        assert hosted.admit(adapter, envelope) == receipt
+        assert next(iter(adapter._conversation_hints.values()))["history"] == bundle["history"]
     finally:
         inbox.close()
     inbox = ManagedInbox(path, bundle["activation_id"])
     try:
         _, claimed = inbox.claim()
         text = json.dumps(claimed)
-        assert "Meet Friday?" in text
+        assert "Meet Friday?" not in text
         assert all(item not in text for item in ("FACT", "MEMORY", "OTHER", "private fact"))
     finally:
         inbox.close()
@@ -253,6 +258,16 @@ def test_verified_ingress_checks_identity_source_and_runtime(tmp_path, monkeypat
             assert asyncio.run(accept(altered)) == 409
         assert receiver.inbox.claim() is None
         assert asyncio.run(accept(envelope)) == 202
-        assert receiver.inbox.claim()[0] == envelope["id"]
+        identifier, claimed = receiver.inbox.claim()
+        assert identifier == envelope["id"]
+        assert "Friday" not in json.dumps(claimed)
+        with hosted.delivery(adapter, claimed) as live:
+            msg = NS(raw_message=live, source=NS(chat_type="dm"), metadata={})
+            hosted.attach(adapter, msg)
+        assert "Friday" not in json.dumps(msg.metadata)
+        with hosted.model_turn(adapter, msg):
+            assert "Friday" in json.dumps(hosted._turn.get()["bundle"]["history"])
+        with hosted.model_turn(adapter, msg):
+            assert not hosted._turn.get()["bundle"]["history"]
     finally:
         receiver.inbox.close()

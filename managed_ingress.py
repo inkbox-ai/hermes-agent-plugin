@@ -43,6 +43,10 @@ class ManagedIngress:
                 await asyncio.sleep(0.25)
                 continue
             event_id, payload = claimed
+            meta = payload.get("hosted_delivery") or {}
+            if "conversation" in meta:
+                # Discard any snapshot journaled by an earlier version.
+                meta["conversation"]["history"] = []
             completed = False
             rejection = None
             work = None

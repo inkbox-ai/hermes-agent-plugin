@@ -4511,8 +4511,9 @@ class InkboxAdapter(BasePlatformAdapter):
                     )
                     if not getattr(self, "_conversation_middleware", False):
                         return web.Response(status=503, text="Conversation support unavailable")
-                    envelope = hosted_conversation.without_enrichment(envelope)
-                receipt = receiver.inbox.accept(envelope)
+                    receipt = hosted_conversation.admit(self, envelope)
+                else:
+                    receipt = receiver.inbox.accept(envelope)
             except ImportError:
                 return web.Response(status=503, text="Conversation support unavailable")
             except (InboxError, KeyError, ValueError, TypeError):

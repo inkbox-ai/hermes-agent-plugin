@@ -12,15 +12,15 @@ from uuid import UUID, uuid5
 
 logger = logging.getLogger(__name__)
 _HISTORY = "inkbox_history"
-_HINTS = ("facts", "memories", "recent")
+_HINTS = ("facts", "memories", "recent", "history")
 _TASK_EVENTS = {"a2a.task.created", "a2a.task.message"}
 _EVENT_CHANNELS = {
     "message.received": "email", "text.received": "sms", "imessage.received": "imessage",
-    "whatsapp.received": "whatsapp", "call.ended": "call", "schedule.fired": "schedule",
-    "inbound.received": "inbound", **{kind: "a2a" for kind in _TASK_EVENTS},
+    "whatsapp.received": "whatsapp", "call.ended": "call",
+    **{kind: "a2a" for kind in _TASK_EVENTS},
     **{f"slack.{event}_received": "slack" for event in ("dm", "group_dm", "channel_message", "mention", "thread_reply")},
 }
-_TOOLS = {"history", "reply", "attachment", "private_reply", "schedule"}
+_TOOLS = {"history", "reply", "attachment", "private_reply"}
 _delivery = ContextVar("inkbox_verified_conversation", default=None)
 _turn = ContextVar("inkbox_conversation_turn", default=None)
 
@@ -88,6 +88,33 @@ def _prepare(bundle, *, known=(), budget=8000):
     return prepared
 
 
+def _hint_key(bundle):
+    # A duplicate may recover its receipt after the authorized scope changes.
+    return bundle["execution_id"], bundle["trigger_id"], bundle["scope_revision"]
+
+
+def _remember(adapter, bundle):
+    hints = getattr(adapter, "_conversation_hints", None)
+    if hints is None:
+        hints = adapter._conversation_hints = OrderedDict()
+    hints[_hint_key(bundle)] = {key: bundle[key] for key in _HINTS}
+    if len(hints) > 256:
+        hints.popitem(last=False)
+
+
+def admit(adapter, envelope):
+    """Keep the verified binding, but never journal a snapshot of earlier correspondence."""
+    meta = envelope["hosted_delivery"]
+    bundle = meta["conversation"]
+    stripped = {**bundle, **{key: [] for key in _HINTS}}
+    receipt = adapter._managed_receiver.inbox.accept({
+        **without_enrichment(envelope), "hosted_delivery": {**meta, "conversation": stripped},
+    })
+    if receipt["state"] == "accepted":
+        _remember(adapter, bundle)
+    return receipt
+
+
 @contextmanager
 def delivery(adapter, envelope):
     """Separate the verified projection from channel payloads and durable routing."""
@@ -116,12 +143,8 @@ def attach(adapter, event):
     raw = event.raw_message or {}
     if not isinstance(raw, dict) or raw.get("id") != bundle["trigger_id"]:
         return
-    hints = getattr(adapter, "_conversation_hints", None)
-    if hints is None:
-        hints = adapter._conversation_hints = OrderedDict()
-    hints[bundle["execution_id"]] = {key: bundle[key] for key in _HINTS}
-    if len(hints) > 256:
-        hints.popitem(last=False)
+    if any(bundle[key] for key in _HINTS):
+        _remember(adapter, bundle)
     stored = {**bundle, **{key: [] for key in _HINTS}}
     event.metadata = {**(event.metadata or {}), _HISTORY: stored}
 
@@ -144,7 +167,10 @@ def model_turn(adapter, event):
         if previous and previous["bundle"]["execution_id"] == bundle["execution_id"]:
             yield
             return
-        hints = getattr(adapter, "_conversation_hints", {}).pop(bundle["execution_id"], {})
+        hints = getattr(adapter, "_conversation_hints", {}).pop(_hint_key(bundle), {}).copy()
+        # Older queues can contain snapshots from a previous process. Only the
+        # current admission may contribute background to the model request.
+        bundle = {**bundle, **{key: [] for key in _HINTS}, "history": hints.pop("history", [])}
         if not getattr(adapter, "_contact_memories_enabled", True):
             hints = {**hints, "memories": []}
         if event.source.chat_type == "group":
