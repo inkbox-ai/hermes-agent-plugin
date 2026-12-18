@@ -14,6 +14,7 @@ from pathlib import Path
 from weakref import ref, WeakSet, WeakValueDictionary
 
 from .conversation import reply_route
+from .hosted_conversation import model_turn
 
 _BINDING = "inkbox_native_binding"
 _EVENT_TYPES = {"message.received", "text.received", "imessage.received", "imessage.reaction_received", "whatsapp.received"}
@@ -250,7 +251,7 @@ async def dispatch(adapter, event):
         if scope is None:
             raise RuntimeError("Native admission requires a connected identity")
         metadata = event.metadata or {}
-        if set(metadata) - {"inkbox_prepared", "inkbox_reply_route", "inkbox_event_type", "inkbox_buffer_context", "companion"}:
+        if set(metadata) - {"inkbox_prepared", "inkbox_reply_route", "inkbox_event_type", "inkbox_buffer_context", "companion", "inkbox_history"}:
             raise RuntimeError("Native admission contains unsupported adapter context")
         slot = _slot(adapter, event, create=True)
         if slot is None:
@@ -575,7 +576,8 @@ def install(adapter, owner):
             raise RuntimeError("Native execution ownership changed")
         token = reply_route.set(route_for(current, event))
         try:
-            response = await existing(event, *args, **kwargs)
+            with model_turn(current, event):
+                response = await existing(event, *args, **kwargs)
             event._inkbox_response_empty = not current._unwrap_ephemeral(response)[0]
             companion = getattr(current, "_companion", None)
             if companion:

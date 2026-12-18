@@ -138,6 +138,22 @@ hermes plugins update inkbox
 hermes gateway restart
 ```
 
+## Hosted conversations
+
+When a signed hosted delivery includes conversation history, Hermes uses the
+earlier messages as background for the new request. Earlier messages cannot
+start another turn or answer a pending approval. The plugin compares message
+IDs with the active session before adding missing context. Temporary contact
+details and recent conversation references stay out of the transcript.
+
+An isolated run uses a separate session for each authorized conversation.
+It restores earlier messages as observations and keeps the incoming message
+separate. The available actions depend on the delivery. For example, a task
+can expose actions for reading and replying to that task.
+
+This integration needs Hermes 0.22.5 and an Inkbox SDK with conversation
+support. It requires no changes to self-hosted webhook setup.
+
 ## Companion mode
 
 Version 0.2.19 requires Inkbox SDK `>=0.7.11,<1.0.0`. An administrator can enable

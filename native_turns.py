@@ -162,7 +162,9 @@ class NativeTurns(CompanionReceiver):
                 "media_urls": getattr(event, "media_urls", None), "media_types": getattr(event, "media_types", None)}
 
     async def accept(self, event):
+        from .hosted_conversation import attach
         self._require_owner()
+        attach(self.adapter, event)
         route = event.metadata["inkbox_reply_route"]
         if _unsupported_whatsapp_turn({"route": route, "event": self._serialize(event)}):
             return
@@ -320,6 +322,8 @@ class NativeTurns(CompanionReceiver):
         task.add_done_callback(done)
 
     async def _batch(self, row, turn):
+        if (turn["event"].get("metadata") or {}).get("inkbox_history"):
+            return
         if turn["route"]["mode"] not in {"imessage", "whatsapp"} or turn["event"].get("media_urls") or turn["route"].get("whatsapp_media_ids") or turn["route"].get("reaction"):
             return
         signal = self.changed.setdefault(row["key"], asyncio.Event())
@@ -334,7 +338,8 @@ class NativeTurns(CompanionReceiver):
                               and all(route.get(key) == next_route.get(key) for key in (
                                   "mode", "author", "conversation_id", "reply_to_message_id", "thread_id", "thread_root_message_id",
                               )))
-                if (not compatible or candidate["first_at"] - turn["first_at"] >= self.max_burst_seconds
+                if (not compatible or (candidate["event"].get("metadata") or {}).get("inkbox_history")
+                        or candidate["first_at"] - turn["first_at"] >= self.max_burst_seconds
                         or len(turn["source_ids"]) + len(candidate["source_ids"]) > self.max_burst_sources
                         or len(turn["event"]["text"]) + len(candidate["event"]["text"]) + 1 > self.max_burst_characters):
                     return

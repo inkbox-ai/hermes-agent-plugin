@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.48 (unreleased)
+
+- Handle signed hosted conversation history and supply temporary references only to the current Hermes model request.
+- Keep earlier messages separate from the live request. Isolated runs restore authorized messages through Hermes session storage and expose only the available tools for the turn.
+
 ## 0.2.47 (unreleased)
 
 ### Fixed
