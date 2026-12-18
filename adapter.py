@@ -4435,7 +4435,9 @@ class InkboxAdapter(BasePlatformAdapter):
             result["last_completed_unix_ms"] = max(result["last_completed_unix_ms"], chat.journal.last_completed_unix_ms())
             activity = chat.journal.activity()
             result["active"] += activity["active"]
-            result["unknown"] |= activity["unknown"]
+            if activity["unknown"]:
+                result["unknown"] = True
+                result.setdefault("unknown_reasons", []).append("chat_children")
             result["capabilities"] = {"normalized_chat": 1, "chat_model_selection": 1, "chat_interactions": 1, "chat_observation": 1, "workspace_schedules": 1}
         return result
 
