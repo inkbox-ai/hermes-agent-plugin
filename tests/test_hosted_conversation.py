@@ -1,0 +1,398 @@
+"""Synthetic conversation turns. The native checks run with Hermes installed."""
+import asyncio
+from copy import deepcopy
+import json
+from types import SimpleNamespace as NS
+from unittest.mock import AsyncMock
+from uuid import uuid4
+
+import pytest
+
+from inkbox_plugin import hosted_conversation as hosted
+
+pytest.importorskip("inkbox.conversation")
+
+
+def event(mode="ephemeral", channel="imessage"):
+    history = [dict(id=f"prior-{i}", revision="1", at=f"2026-01-01T10:0{i}:00Z",
+                    direction="inbound", speaker=name, text=text)
+               for i, (name, text) in enumerate([("First", "Meet Friday?"), ("Second", "Three?"), ("Third", "Yes.")])]
+    bundle = dict(version=1, mode=mode, channel=channel, organization_id="org", identity_id="identity",
+                  activation_id=str(uuid4()), execution_id=str(uuid4()), scope_revision="scope",
+                  conversation_id="thread", trigger_id="evt_" + "1" * 64, live_ids=["live"], history=history,
+                  facts=["FACT"], memories=["MEMORY"], recent=[dict(channel="call", id="OTHER", at=history[0]["at"])],
+                  truncated=False)
+    return dict(id=bundle["trigger_id"], event_type="imessage.received", data={"message": {"id": "live", "conversation_id": "thread", "text": "Book?"}},
+                hosted_delivery=dict(version=1, event_id=bundle["trigger_id"], activation_id=bundle["activation_id"],
+                                     starts_agent=True, conversation=bundle))
+
+
+def bindings(envelope):
+    b = envelope["hosted_delivery"]["conversation"]
+    return {key: b[key] for key in ("organization_id", "identity_id", "activation_id", "execution_id", "scope_revision")}
+
+
+def test_execution_must_match_before_catalog_or_turn():
+    envelope = event()
+    for key in bindings(envelope):
+        broker = AsyncMock()
+        with pytest.raises(ValueError):
+            asyncio.run(hosted.run_isolated(envelope, **{**bindings(envelope), key: "wrong"},
+                                            broker=broker, run_turn=AsyncMock()))
+        broker.assert_not_called()
+    for kind in ("a2a.sent_task.updated", "schedule.fired", "inbound.received"):
+        envelope["event_type"] = kind
+        with pytest.raises(ValueError):
+            asyncio.run(hosted.run_isolated(envelope, **bindings(envelope), broker=AsyncMock(), run_turn=AsyncMock()))
+
+
+def test_task_operations_are_bound_and_stable():
+    envelope = event(channel="a2a")
+    envelope.update(event_type="a2a.task.message", data={"task_id": "thread"})
+    envelope["hosted_delivery"]["conversation"]["history"] = []
+    broker = AsyncMock(return_value={"tools": [{"name": name} for name in (
+        "task_reply", "task_read", "task_create", "reply", "mcp_extra", "schedule")]})
+
+    async def run(request, invoke):
+        assert request["tools"] == ["task_read", "task_reply"]
+        for name, args in [("task_create", {}), ("task_read", {"task_id": "sibling"}), ("schedule", {})]:
+            with pytest.raises(PermissionError):
+                await invoke("call", name, args)
+        await invoke("progress", "task_reply", {"task_id": "thread", "state": "working", "text": "Checking"})
+    for _ in range(2):
+        asyncio.run(hosted.run_isolated(envelope, **bindings(envelope), broker=broker, run_turn=run))
+    assert broker.await_count == 4
+    assert broker.await_args_list[1] == broker.await_args_list[3]
+
+
+def test_isolated_limited_catalog_and_budget():
+    envelope = event()
+    broker = AsyncMock(return_value={"tools": [{"name": name} for name in (
+        "history", "mcp_calendar", "schedule", "private_reply", "task_reply", "mcp", "contact_edit")]})
+
+    async def run(request, invoke):
+        assert request["tools"] == ["history", "mcp_calendar", "private_reply"]
+        with pytest.raises(PermissionError):
+            await invoke("bad", "schedule", {})
+        assert "omitted" in request["context"]
+        assert "Friday" not in request["context"]
+        assert request["live"]["data"] == envelope["data"]
+        await invoke("a", "mcp_calendar", {"query": "week"})
+        assert broker.await_args.args[1:] == ("mcp", {"name": "mcp_calendar", "arguments": {"query": "week"}})
+    asyncio.run(hosted.run_isolated(envelope, **bindings(envelope), broker=broker, run_turn=run, budget=1))
+
+
+def test_native_reopen_recovery_and_scope(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    db_type = pytest.importorskip("hermes_state").SessionDB
+    envelope = event()
+    bundle = envelope["hosted_delivery"]["conversation"]
+    prepared = hosted._prepare(bundle)
+    sid = "inkbox-" + prepared["session_key"]
+    db = db_type(db_path=tmp_path / "state.db")
+    try:
+        hosted._native_history(db, {**prepared, "history": prepared["history"][:1]})
+    finally:
+        db.close()
+    monkeypatch.setattr("hermes_state.SessionDB", lambda: db_type(db_path=tmp_path / "state.db"))
+    runs = []
+    async def run(request, invoke):
+        runs.append(request)
+    for _ in range(2):
+        asyncio.run(hosted.run_isolated(envelope, **bindings(envelope), broker=AsyncMock(return_value={"tools": []}),
+                                        run_turn=run))
+    db = db_type(db_path=tmp_path / "state.db")
+    try:
+        rows = db.get_messages_as_conversation(sid)
+        assert [row["message_id"] for row in rows] == ["prior-0", "prior-1", "prior-2"]
+        assert all(row["observed"] and row["role"] == "user" for row in rows)
+        assert [json.loads(row["content"]) for row in rows] == bundle["history"]
+        assert all(hint not in json.dumps(rows) for hint in ("FACT", "MEMORY", "OTHER", "Book?"))
+        assert runs[0]["context"].count("Meet Friday?") == 1
+        assert "OTHER" in runs[0]["context"] and "Book?" not in runs[0]["context"]
+        bundle["scope_revision"] = "changed"
+        assert not db.get_messages_as_conversation("inkbox-" + hosted._prepare(bundle)["session_key"])
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("known_count", [0, 1, 3])
+def test_persistent_provider_copy_only(known_count, monkeypatch):
+    middleware = pytest.importorskip("hermes_cli.middleware")
+    plugins = pytest.importorskip("hermes_cli.plugins")
+    manager = NS(_middleware={"llm_execution": [hosted.inject_context]})
+    monkeypatch.setattr(plugins, "_delivery_manager", lambda: manager)
+    envelope = event("persistent")
+    bundle = envelope["hosted_delivery"]["conversation"]
+    adapter = NS(_identity_id="identity", _managed_receiver=NS(inbox=NS(activation_id=bundle["activation_id"])))
+    with hosted.delivery(adapter, envelope) as live:
+        msg = NS(raw_message=live, source=NS(chat_type="dm"), metadata={})
+        hosted.attach(adapter, msg)
+    assert all(value not in json.dumps(vars(msg), default=str) for value in ("FACT", "OTHER", "MEMORY", "Friday"))
+    rows = [{"role": "user", "message_id": item["id"], "content": item["text"]}
+            for item in bundle["history"][:known_count]]
+    wire = {"messages": [*rows, {"role": "user", "content": "Book?"}]}
+    original = deepcopy(wire)
+    def submit(turn="turn"):
+        return middleware.run_llm_execution_middleware(wire, lambda request: request, session_id="session", turn_id=turn)
+    refresh = AsyncMock(return_value=bundle)
+    monkeypatch.setattr(hosted, "_refresh", refresh)
+
+    async def run():
+        async with hosted.model_turn(adapter, msg):
+            hosted.begin_model_turn("session", turn_id="turn", conversation_history=rows)
+            sent = submit()
+            text = json.dumps(sent)
+            assert text.index("Friday") < text.index("Three?") < text.index("Yes.") < text.index("Book?")
+            assert all(text.count(value) == 1 for value in ("Friday", "Three?", "Yes.", "FACT", "OTHER", "MEMORY", "Book?"))
+            assert submit("other") == original
+            async with hosted.model_turn(adapter, msg):
+                assert submit() == sent
+        assert submit() == wire == original
+    asyncio.run(run())
+    refresh.assert_awaited_once_with(adapter, msg.metadata["inkbox_history"])
+
+
+def test_active_session_only_and_confirmed_outbound():
+    envelope = event("persistent")
+    bundle = envelope["hosted_delivery"]["conversation"]
+    first, echo, other = bundle["history"]
+    echo["direction"] = "outbound"
+    record = {"session_id": "active", "id": first["id"], "sent": {"content": echo["text"], "message_id": echo["id"]}}
+    adapter = NS(_native_turns=NS(rows={"r": {"chat_id": "chat", "turns": [record]}}))
+    msg = NS(source=NS(chat_id="chat"))
+    rows = [{"role": "user", "message_id": first["id"], "content": "[inkbox:imessage]\n" + first["text"]},
+            {"role": "assistant", "content": echo["text"]},
+            {"role": "user", "message_id": other["id"], "content": "edited " + other["text"]}]
+    for sid, expected in [("active", [other]), ("rotated", [echo, other])]:
+        active = hosted._with_receipts(adapter, msg, sid, rows)
+        assert hosted._prepare(bundle, known=hosted._known(bundle, active))["history"] == expected
+    assert "message_id" not in rows[1]
+    record["native_admission"] = {"receipt": {"session_id": record.pop("session_id")}}
+    assert hosted._with_receipts(adapter, msg, "active", rows)[1]["message_id"] == echo["id"]
+    retired = {first["id"]}
+    hosted._with_receipts(adapter, msg, "active", [], retired=retired)
+    assert retired == {first["id"], echo["id"]}
+
+
+def test_managed_inbox_reopen_without_optional_context(tmp_path):
+    from inkbox.managed_inbox import ManagedInbox
+
+    envelope = event("persistent")
+    envelope["data"]["contacts"] = [{"memories": ["private fact"]}]
+    bundle = envelope["hosted_delivery"]["conversation"]
+    path = tmp_path / "inbox.db"
+    inbox = ManagedInbox(path, bundle["activation_id"])
+    try:
+        adapter = NS(_managed_receiver=NS(inbox=inbox))
+        receipt = hosted.admit(adapter, envelope)
+        assert hosted.admit(adapter, envelope) == receipt
+        assert not hasattr(adapter, "_conversation_hints")
+    finally:
+        inbox.close()
+    inbox = ManagedInbox(path, bundle["activation_id"])
+    try:
+        _, claimed = inbox.claim()
+        text = json.dumps(claimed)
+        assert "Meet Friday?" not in text
+        assert all(item not in text for item in ("FACT", "MEMORY", "OTHER", "private fact"))
+    finally:
+        inbox.close()
+
+
+def test_late_invocation_after_return_and_unknown_events():
+    envelope = event()
+    bundle = envelope["hosted_delivery"]["conversation"]
+    bundle["history"] = []
+    closures = []
+    async def run(request, invoke):
+        closures.append(invoke)
+    broker = AsyncMock(return_value={"tools": [{"name": "reply"}]})
+    asyncio.run(hosted.run_isolated(envelope, **bindings(envelope), broker=broker, run_turn=run))
+    with pytest.raises(PermissionError):
+        asyncio.run(closures[0]("call", "reply", {"text": "late"}))
+    for kind in ("owner.chat", "a2a.task.created", "message.received", "imessage.reaction_received"):
+        with pytest.raises(ValueError):
+            asyncio.run(hosted.run_isolated({**envelope, "event_type": kind}, **bindings(envelope), broker=broker, run_turn=run))
+    assert broker.await_count == 1
+
+
+@pytest.mark.parametrize("removed", ["compaction", "deletion"])
+def test_observations_never_revive_removed_messages(tmp_path, monkeypatch, removed):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    db_type = pytest.importorskip("hermes_state").SessionDB
+    db = db_type(db_path=tmp_path / "state.db")
+    prepared = hosted._prepare(event()["hosted_delivery"]["conversation"])
+    sid = "inkbox-" + prepared["session_key"]
+    try:
+        hosted._native_history(db, prepared)
+        if removed == "compaction":
+            db.archive_and_compact(sid, [{"role": "user", "content": "A meeting was discussed."}])
+            expected = []
+        else:
+            db.deactivate_message(sid, db.get_messages(sid)[0]["id"])
+            expected = prepared["history"][1:]
+        assert hosted._native_history(db, prepared) == expected
+        assert "Friday" not in json.dumps(db.get_messages_as_conversation(sid))
+    finally:
+        db.close()
+
+
+def test_verified_ingress_checks_identity_source_and_runtime(tmp_path, monkeypatch):
+    from inkbox_plugin import adapter as module
+    from inkbox_plugin.managed_ingress import ManagedIngress
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    envelope = event("persistent")
+    binding = bindings(envelope)
+    adapter = object.__new__(module.InkboxAdapter)
+    adapter._require_signature = False
+    adapter._provider_secret = lambda _: "synthetic"
+    adapter._base_url = "https://api.example.test"
+    adapter._identity_id = binding["identity_id"]
+    adapter._managed_receiver = receiver = ManagedIngress(adapter, binding["activation_id"])
+    provider = NS(name="inkbox", verify=lambda **_: False)
+    monkeypatch.setattr(module, "match_provider", lambda _: provider)
+
+    async def accept(payload):
+        request = NS(read=AsyncMock(return_value=json.dumps(payload).encode()), headers={}, url="https://receiver.example.test")
+        return (await adapter._accept_webhook(request)).status
+
+    try:
+        assert asyncio.run(accept(envelope)) == 401
+        provider.verify = lambda **_: True
+        assert asyncio.run(accept(envelope)) == 503
+        adapter._conversation_middleware = True
+        for key in ("identity_id", "mode", "live_ids", "trigger_id", "conversation_id", "channel"):
+            altered = deepcopy(envelope)
+            altered["hosted_delivery"]["conversation"][key] = ["sibling"] if key == "live_ids" else "wrong"
+            assert asyncio.run(accept(altered)) == 409
+        assert receiver.inbox.claim() is None
+        assert asyncio.run(accept(envelope)) == 202
+        identifier, claimed = receiver.inbox.claim()
+        assert identifier == envelope["id"]
+        assert "Friday" not in json.dumps(claimed)
+        with hosted.delivery(adapter, claimed) as live:
+            msg = NS(raw_message=live, source=NS(chat_type="dm"), metadata={})
+            hosted.attach(adapter, msg)
+        assert "Friday" not in json.dumps(msg.metadata)
+        monkeypatch.setattr(hosted, "_refresh", AsyncMock(side_effect=RuntimeError("Unavailable")))
+
+        async def attempt():
+            async with hosted.model_turn(adapter, msg):
+                pytest.fail("Missing history reached the model")
+        with pytest.raises(RuntimeError, match="Unavailable"):
+            asyncio.run(attempt())
+    finally:
+        receiver.inbox.close()
+
+@pytest.mark.parametrize("field", ["organization_id", "identity_id", "activation_id", "scope_revision",
+                                   "channel", "conversation_id"])
+def test_native_session_scope(field):
+    bundle = event("persistent")["hosted_delivery"]["conversation"]
+
+    def thread(**changes):
+        msg = NS(metadata={"inkbox_history": {**bundle, **changes}}, source=NS(thread_id="original"))
+        hosted.scope_thread(msg)
+        return msg.source.thread_id
+
+    assert thread() == thread(live_ids=["later"], execution_id="other", trigger_id="later")
+    assert thread() != thread(**{field: "other"})
+
+
+def test_non_trigger_and_unknown_routes_rejected():
+    envelope = event("persistent")
+    for altered in [
+        {**envelope, "event_type": "unknown"},
+        {**envelope, "hosted_delivery": {**envelope["hosted_delivery"], "starts_agent": False}},
+        {**envelope, "data": {"message": {"id": "live"}}},
+    ]:
+        with pytest.raises(ValueError):
+            hosted.verified_bundle(altered, mode="persistent", identity_id="identity",
+                                   activation_id=envelope["hosted_delivery"]["activation_id"])
+
+
+def test_persistent_transcription_binds_the_retained_message():
+    envelope = event("persistent")
+    envelope["event_type"] = "message.transcription_finished"
+    envelope["data"].update(channel="imessage", message_id="live")
+    meta = envelope["hosted_delivery"]
+
+    def validate():
+        return hosted.verified_bundle(envelope, mode="persistent", identity_id="identity",
+                                      activation_id=meta["activation_id"])
+
+    assert validate() == meta["conversation"]
+    envelope["data"]["message"]["conversation_id"] = "other"
+    with pytest.raises(ValueError):
+        validate()
+
+
+def test_refresh_rechecks_the_whole_binding_and_never_follows_redirects(monkeypatch):
+    import aiohttp
+
+    async def run():
+        original = event("persistent")
+        bundle = original["hosted_delivery"]["conversation"]
+        reference = hosted._reference(bundle)
+        adapter = NS(_managed_receiver=NS(inbox=NS(activation_id=bundle["activation_id"])),
+                     _identity_id="identity", _api_key="synthetic", _identity_handle="agent",
+                     _base_url="https://example.invalid/")
+        changed = deepcopy(original)
+        changed["hosted_delivery"]["conversation"].update(history=[], truncated=True, facts=["Updated"])
+        responses = []
+
+        class Response:
+            async def __aenter__(self):
+                self.status, self.body = responses.pop(0)
+                return self
+
+            async def __aexit__(self, *args):
+                pass
+
+            async def json(self):
+                if self.body is None:
+                    raise ValueError("malformed")
+                return self.body
+
+        def post(client, url, *, headers, json, allow_redirects):
+            assert url == adapter._base_url + "api/v1/identities/agent/hosting/conversation-context"
+            assert headers == {"X-API-Key": "synthetic"} and allow_redirects is False
+            assert json == {"event_id": original["id"], "activation_id": bundle["activation_id"]}
+            return Response()
+
+        monkeypatch.setattr(aiohttp.ClientSession, "post", post)
+        monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+        responses.extend([(503, None), (200, changed)])
+        assert await hosted._refresh(adapter, reference) == changed["hosted_delivery"]["conversation"]
+        for status in (302, 401, 410, 200):
+            responses.append((status, None))
+            with pytest.raises(hosted.ContextUnavailable):
+                await hosted._refresh(adapter, reference)
+        for key in ("organization_id", "scope_revision", "execution_id"):
+            invalid = deepcopy(original)
+            invalid["hosted_delivery"]["conversation"][key] = "other"
+            responses.append((200, invalid))
+            with pytest.raises(hosted.ContextUnavailable):
+                await hosted._refresh(adapter, reference)
+        responses.extend([(404, None)] * 4)
+        with pytest.raises(hosted.ContextUnavailable):
+            await hosted._refresh(adapter, reference)
+        assert not responses
+    asyncio.run(run())
+
+def test_recovered_shared_session_stops_before_refresh(monkeypatch):
+    bundle = event("persistent")["hosted_delivery"]["conversation"]
+    adapter = NS(_identity_id=bundle["identity_id"], _managed_receiver=NS(inbox=NS(activation_id=bundle["activation_id"])))
+    msg = NS(metadata={"inkbox_prepared": True, "inkbox_history": hosted._reference(bundle)},
+             source=NS(thread_id="legacy", chat_type="dm"))
+    refresh = AsyncMock(return_value=bundle)
+    monkeypatch.setattr(hosted, "_refresh", refresh)
+
+    async def run():
+        with pytest.raises(hosted.ContextUnavailable):
+            async with hosted.model_turn(adapter, msg):
+                pytest.fail("A shared transcript reached the model")
+        assert msg._inkbox_context_unavailable
+    asyncio.run(run())
+    refresh.assert_not_awaited()

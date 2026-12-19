@@ -15,7 +15,7 @@ def _uncertain(value):
 
 def status(adapter):
     active = int(getattr(adapter, "_managed_ingress", 0))
-    unknown = False
+    reasons = []
     unsettled = review_required = 0
     failure = None
     receiver = getattr(adapter, "_managed_receiver", None)
@@ -25,7 +25,8 @@ def status(adapter):
         active += summary["pending"] + summary["active"]
         # Finished deliveries with an unknown outcome are reported apart from `unknown`; they cannot keep the agent busy.
         unsettled, review_required = summary["unsettled"], summary["review_required"]
-        unknown |= any(task.done() for task in receiver.tasks)
+        if any(task.done() for task in receiver.tasks):
+            reasons.append("inbox_loop_stopped")
     for name in ("_pending_sms_text_batch_tasks", "_a2a_admission_tasks"):
         tasks = getattr(adapter, name, {})
         if isinstance(tasks, dict):
@@ -41,7 +42,8 @@ def status(adapter):
             continue
         active += sum(not task.done() for task in receiver.tasks.values())
         active += sum(not task.done() for task in receiver.outbound)
-        unknown |= _uncertain(list(receiver.rows.values()))
+        if _uncertain(list(receiver.rows.values())):
+            reasons.append("companion_turn" if name == "_companion" else "native_turn")
         from .managed_inbox import FAILURE_CODES
         for row in receiver.rows.values():
             for turn in row.get("turns", []):
@@ -57,5 +59,6 @@ def status(adapter):
             and getattr(adapter, "_last_turn_success_unix_ms", 0) > failure["finished_unix_ms"]):
         failure = None
     return {"ready": bool(adapter.is_connected) and not getattr(adapter, "_managed_draining", False),
-            "active": active, "unknown": unknown, "unsettled": unsettled, "review_required": review_required,
+            "active": active, "unknown": bool(reasons), "unsettled": unsettled, "review_required": review_required,
+            **({"unknown_reasons": reasons} if reasons else {}),
             **({"last_delivery_failure": failure} if failure else {})}

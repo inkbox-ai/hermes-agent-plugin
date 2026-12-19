@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 
 from .managed_inbox import ManagedInbox
+from .hosted_conversation import delivery
 from .managed_work import DeliveryWork, describe, scope
 
 logger = logging.getLogger(__name__)
@@ -42,6 +43,10 @@ class ManagedIngress:
                 await asyncio.sleep(0.25)
                 continue
             event_id, payload = claimed
+            meta = payload.get("hosted_delivery") or {}
+            if "conversation" in meta:
+                # Discard any snapshot journaled by an earlier version.
+                meta["conversation"]["history"] = []
             completed = False
             rejection = None
             work = None
@@ -56,12 +61,14 @@ class ManagedIngress:
                         status = recorded.status
                         completed = 200 <= status < 300
                     elif payload.get('companion') is not None:
-                        await self.gateway._companion.accept(payload)
+                        # Companion owns its snapshot boundary and reply coordinates.
+                        with delivery(self.gateway, payload) as live:
+                            await self.gateway._companion.accept(live)
                         completed = True
                     else:
                         work = DeliveryWork()
-                        with scope((work,)):
-                            response = await self.gateway._route_inkbox_event(payload['event_type'], payload)
+                        with scope((work,)), delivery(self.gateway, payload) as live:
+                            response = await self.gateway._route_inkbox_event(live['event_type'], live)
                         work.seal()
                         status = response.status
                         if 200 <= status < 300:

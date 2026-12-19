@@ -79,6 +79,37 @@ class NativeTurns(CompanionReceiver):
         self.monitors: dict[str, asyncio.Task] = {}
         self.delivery_status: dict[str, dict] = {}
         self.unconfirmed_controls: dict[str, tuple[str, str]] = {}
+        self._managed_turns = {}
+
+    def _save(self, row):
+        super()._save(row)
+        if not self._managed_turns:
+            return
+        for turn in row["turns"]:
+            if turn.get("state") in {"done", "cancelled", "uncertain", "quarantined"} or row.get("blocked"):
+                finished = self._managed_turns.pop((row["key"], turn["id"]), None)
+                if finished is not None and not finished.done():
+                    finished.set_result(turn["state"] == "done")
+
+    def _track_managed_turn(self, row, turn):
+        """Keep refresh available until this exact queued input has settled."""
+        from . import managed_work
+
+        key = (row["key"], turn["id"])
+        finished = self._managed_turns[key] = asyncio.get_running_loop().create_future()
+
+        async def wait():
+            try:
+                if not await finished:
+                    if turn.get("error_code") == "native_dispatch_failed":
+                        raise managed_work.DeliveryFailed("native_dispatch_failed")
+                    raise RuntimeError("Queued conversation turn did not complete")
+            finally:
+                self._managed_turns.pop(key, None)
+
+        task = managed_work.spawn(wait())
+        self.dispatches.add(task)
+        task.add_done_callback(self.dispatches.discard)
 
     async def start(self):
         from .host_fencing import observe_native_workers
@@ -162,7 +193,10 @@ class NativeTurns(CompanionReceiver):
                 "media_urls": getattr(event, "media_urls", None), "media_types": getattr(event, "media_types", None)}
 
     async def accept(self, event):
+        from .hosted_conversation import attach, has_history, scope_thread
         self._require_owner()
+        attach(self.adapter, event)
+        scope_thread(event)
         route = event.metadata["inkbox_reply_route"]
         if _unsupported_whatsapp_turn({"route": route, "event": self._serialize(event)}):
             return
@@ -254,6 +288,8 @@ class NativeTurns(CompanionReceiver):
                 row["turns"].remove(turn)
                 self._discard_empty_row(row)
             raise
+        if has_history(event):
+            self._track_managed_turn(row, turn)
         self.changed.setdefault(key, asyncio.Event()).set()
         if row.get("blocked") and row["chat_id"] not in self.active:
             await self._recover_fenced_native(row)
@@ -320,6 +356,8 @@ class NativeTurns(CompanionReceiver):
         task.add_done_callback(done)
 
     async def _batch(self, row, turn):
+        if (turn["event"].get("metadata") or {}).get("inkbox_history"):
+            return
         if turn["route"]["mode"] not in {"imessage", "whatsapp"} or turn["event"].get("media_urls") or turn["route"].get("whatsapp_media_ids") or turn["route"].get("reaction"):
             return
         signal = self.changed.setdefault(row["key"], asyncio.Event())
@@ -334,7 +372,8 @@ class NativeTurns(CompanionReceiver):
                               and all(route.get(key) == next_route.get(key) for key in (
                                   "mode", "author", "conversation_id", "reply_to_message_id", "thread_id", "thread_root_message_id",
                               )))
-                if (not compatible or candidate["first_at"] - turn["first_at"] >= self.max_burst_seconds
+                if (not compatible or (candidate["event"].get("metadata") or {}).get("inkbox_history")
+                        or candidate["first_at"] - turn["first_at"] >= self.max_burst_seconds
                         or len(turn["source_ids"]) + len(candidate["source_ids"]) > self.max_burst_sources
                         or len(turn["event"]["text"]) + len(candidate["event"]["text"]) + 1 > self.max_burst_characters):
                     return
@@ -590,7 +629,11 @@ class NativeTurns(CompanionReceiver):
             if proof is not None:
                 turn["worker_completion"] = proof
             success = str(getattr(outcome, "value", outcome)).lower() == "success"
-            if (turn.get("preflight_failure") and turn.get("answer") is not None
+            if getattr(event, "_inkbox_context_unavailable", False):
+                # No model submission occurred. Do not block the next authorized turn.
+                turn.update(state="cancelled", fenced=True, error_code="native_dispatch_failed",
+                            rejected_unix_ms=int(time.time() * 1000))
+            elif (turn.get("preflight_failure") and turn.get("answer") is not None
                     and turn["state"] not in {"cancelled", "quarantined", "uncertain", "sending"}):
                 # The model finished, but a read-only preflight did not admit a
                 # send. Preserve that answer; never turn it into unknown delivery.
