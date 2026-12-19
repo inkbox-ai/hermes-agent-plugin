@@ -14,7 +14,7 @@ from pathlib import Path
 from weakref import ref, WeakSet, WeakValueDictionary
 
 from .conversation import reply_route
-from .hosted_conversation import model_turn
+from .hosted_conversation import has_history, model_turn
 
 _BINDING = "inkbox_native_binding"
 _EVENT_TYPES = {"message.received", "text.received", "imessage.received", "imessage.reaction_received", "whatsapp.received"}
@@ -283,6 +283,11 @@ async def dispatch(adapter, event):
         inputs = getattr(adapter, "_inkbox_producer_inputs", None)
         if inputs is None:
             inputs = adapter._inkbox_producer_inputs = WeakValueDictionary()
+        # Keep the managed receipt open while a queued input still needs to
+        # refresh its conversation. Native admission alone is not completion.
+        finished = None
+        if slot[3]["kind"] == "ordinary" and has_history(event):
+            finished = event._inkbox_conversation_finished = asyncio.get_running_loop().create_future()
         inputs[record["digest"]] = event
         original_metadata, original_raw = event.metadata, event.raw_message
         try:
@@ -311,6 +316,14 @@ async def dispatch(adapter, event):
             _watch_receipt(adapter, authority, receipt.admission_id, event)
         finally:
             event.metadata, event.raw_message = original_metadata, original_raw
+    if finished is not None:
+        event._gateway_accepted = True
+        if not await finished:
+            actual = getattr(event, "_inkbox_execution_event", event)
+            if getattr(actual, "_inkbox_context_unavailable", False):
+                from .managed_work import DeliveryFailed
+                raise DeliveryFailed("native_dispatch_failed")
+            raise RuntimeError("Conversation turn did not complete")
 
 
 def _ledger_row(authority, event, record):
@@ -362,6 +375,7 @@ def bind_execution(adapter, event):
     original = getattr(adapter, "_inkbox_producer_inputs", {}).get(record["digest"])
     if original is not None:
         original._inkbox_execution_event = event
+        event._inkbox_conversation_finished = getattr(original, "_inkbox_conversation_finished", None)
     event._inkbox_recovered_delivery = True  # never steal an unrelated Base session guard
     if binding["kind"] == "hosted":
         event.raw_message = deepcopy(record["event"]["metadata"]["inkbox_hosted_context"])
@@ -515,7 +529,14 @@ async def complete(adapter, event, outcome):
         observer.cancel()
     if (event.metadata or {}).get("inkbox_interrupted"):
         outcome = "cancelled"
-    await adapter.on_processing_complete(event, outcome)
+    finished = getattr(event, "_inkbox_conversation_finished", None)
+    completed = False
+    try:
+        await adapter.on_processing_complete(event, outcome)
+        completed = str(getattr(outcome, "value", outcome)).lower() == "success"
+    finally:
+        if finished is not None and not finished.done():
+            finished.set_result(completed and not getattr(event, "_inkbox_context_unavailable", False))
     if getattr(event, "_inkbox_recovered_companion", False):
         receiver = adapter._companion
         receiver.active.pop(str(event.source.chat_id), None)
@@ -576,7 +597,7 @@ def install(adapter, owner):
             raise RuntimeError("Native execution ownership changed")
         token = reply_route.set(route_for(current, event))
         try:
-            with model_turn(current, event):
+            async with model_turn(current, event):
                 response = await existing(event, *args, **kwargs)
             event._inkbox_response_empty = not current._unwrap_ephemeral(response)[0]
             companion = getattr(current, "_companion", None)

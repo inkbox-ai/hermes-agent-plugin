@@ -10462,7 +10462,7 @@ class InkboxAdapter(BasePlatformAdapter):
                 key = self._conversation_session_key(event.source)
                 previous = peek(key)
             try:
-                with hosted_conversation.model_turn(self, event):
+                async with hosted_conversation.model_turn(self, event):
                     response = await handler(event)
             finally:
                 # Observe the host's actual local session rotation, never a
@@ -10496,6 +10496,15 @@ class InkboxAdapter(BasePlatformAdapter):
             origin = reply_route.get()
             if origin and origin.get("chat_id") == str(kwargs.get("chat_id")):
                 context = {**context, "reply_route": origin}
+                # Native assistant rows have no transport ID. Keep a confirmed
+                # send with the originating admission, beyond the failure TTL.
+                journal = self._conversation_state()
+                key = origin["chat_id"]
+                record = journal.row(key).get("native_admissions", {}).get(origin.get("message_id"))
+                if record and record["event"]["metadata"].get("inkbox_history"):
+                    record["sent"] = {"message_id": kwargs["msg_id"],
+                                      "digest": hashlib.sha256(kwargs["body"].encode()).hexdigest()}
+                    journal.save(key)
             self._conversation_state().remember("outbound", kwargs["msg_id"], context)
             self._saved_outbound_routes()
 
@@ -10593,6 +10602,7 @@ class InkboxAdapter(BasePlatformAdapter):
                  "remote_phone_number": author, "remote_number": author, "to": author,
                  "stored_message_id": str(item.get("id") or "") if channel == "email" else "",
                  "conversation_kind": "group" if event.source.chat_type == "group" else "direct"}
+        hosted_conversation.scope_thread(event)
         journal = self._conversation_state()
         key = str(event.source.chat_id)
         journal.row(key)["chat_type"] = event.source.chat_type

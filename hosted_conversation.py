@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
 import logging
-from collections import OrderedDict
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from datetime import datetime
+from urllib.parse import quote
 from uuid import UUID, uuid5
 
 logger = logging.getLogger(__name__)
@@ -32,6 +34,20 @@ def _json(value):
 def verified_bundle(envelope, *, mode, identity_id, activation_id, **bindings):
     """Validate linkage after the transport has authenticated the envelope."""
     from inkbox.conversation import validate_conversation
+
+    if mode == "persistent":
+        from inkbox.conversation_delivery import bind_delivery
+
+        if envelope.get("event_type") == "message.transcription_finished":
+            from .transcription import completion_channel
+
+            channel = completion_channel(envelope)
+            if not channel:
+                raise ValueError("Mismatched transcription")
+            # Validate the retained message with the original channel's rules.
+            received = "slack.thread_reply_received" if channel == "slack" else channel + ".received"
+            envelope = {**envelope, "event_type": received}
+        return bind_delivery(envelope, mode=mode, activation_id=activation_id, identity_id=identity_id)
 
     meta = envelope["hosted_delivery"]
     bundle = validate_conversation(meta["conversation"])
@@ -88,31 +104,55 @@ def _prepare(bundle, *, known=(), budget=8000):
     return prepared
 
 
-def _hint_key(bundle):
-    # A duplicate may recover its receipt after the authorized scope changes.
-    return bundle["execution_id"], bundle["trigger_id"], bundle["scope_revision"]
+def _reference(bundle):
+    return {**bundle, **{key: [] for key in _HINTS}}
 
 
-def _remember(adapter, bundle):
-    hints = getattr(adapter, "_conversation_hints", None)
-    if hints is None:
-        hints = adapter._conversation_hints = OrderedDict()
-    hints[_hint_key(bundle)] = {key: bundle[key] for key in _HINTS}
-    if len(hints) > 256:
-        hints.popitem(last=False)
+class ContextUnavailable(RuntimeError):
+    """The current source could not be authorized before model submission."""
+
+
+async def _refresh(adapter, reference):
+    """Recheck the claimed source, including deliveries recovered after restart."""
+    import aiohttp
+
+    path = "/api/v1/identities/" + quote(adapter._identity_handle, safe="") + "/hosting/conversation-context"
+    request = {"activation_id": reference["activation_id"], "event_id": reference["trigger_id"]}
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as client:
+        for delay in (0, 1, 5, 15):
+            if delay:
+                await asyncio.sleep(delay)
+            try:
+                async with client.post(adapter._base_url.rstrip("/") + path, json=request,
+                                       headers={"X-API-Key": adapter._api_key}, allow_redirects=False) as response:
+                    if response.status in {404, 408, 429} or response.status >= 500:
+                        continue
+                    if response.status != 200:
+                        break
+                    envelope = await response.json()
+            except (TimeoutError, aiohttp.ClientError):
+                continue
+            except ValueError:
+                break
+            try:
+                bundle = verified_bundle(envelope, mode="persistent", identity_id=str(adapter._identity_id),
+                                         activation_id=adapter._managed_receiver.inbox.activation_id)
+                if _reference(bundle) == {**reference, "truncated": bundle["truncated"]}:
+                    return bundle
+            except (AttributeError, KeyError, TypeError, ValueError):
+                pass
+            break
+    raise ContextUnavailable("Conversation context unavailable")
 
 
 def admit(adapter, envelope):
     """Keep the verified binding, but never journal a snapshot of earlier correspondence."""
     meta = envelope["hosted_delivery"]
     bundle = meta["conversation"]
-    stripped = {**bundle, **{key: [] for key in _HINTS}}
-    receipt = adapter._managed_receiver.inbox.accept({
+    stripped = _reference(bundle)
+    return adapter._managed_receiver.inbox.accept({
         **without_enrichment(envelope), "hosted_delivery": {**meta, "conversation": stripped},
     })
-    if receipt["state"] == "accepted":
-        _remember(adapter, bundle)
-    return receipt
 
 
 @contextmanager
@@ -143,9 +183,7 @@ def attach(adapter, event):
     raw = event.raw_message or {}
     if not isinstance(raw, dict) or raw.get("id") != bundle["trigger_id"]:
         return
-    if any(bundle[key] for key in _HINTS):
-        _remember(adapter, bundle)
-    stored = {**bundle, **{key: [] for key in _HINTS}}
+    stored = _reference(bundle)
     event.metadata = {**(event.metadata or {}), _HISTORY: stored}
 
 
@@ -153,8 +191,21 @@ def has_history(event):
     return _HISTORY in (event.metadata or {})
 
 
-@contextmanager
-def model_turn(adapter, event):
+def _thread_id(reference):
+    from inkbox.conversation import prepare_conversation
+
+    return "inkbox-" + prepare_conversation(reference)["session_key"]
+
+
+def scope_thread(event):
+    """Keep the transport reply address separate from the conversation's native session."""
+    bundle = (event.metadata or {}).get(_HISTORY)
+    if bundle:
+        event.source.thread_id = _thread_id(_reference(bundle))
+
+
+@asynccontextmanager
+async def model_turn(adapter, event):
     """Scope hydration to the actual claimed turn, including the model worker thread."""
     bundle = (event.metadata or {}).get(_HISTORY)
     active = None
@@ -163,18 +214,26 @@ def model_turn(adapter, event):
             raise ValueError("Mismatched conversation owner")
         if bundle["activation_id"] != adapter._managed_receiver.inbox.activation_id:
             raise ValueError("Inactive conversation")
+        reference = _reference(bundle)
         previous = _turn.get()
-        if previous and previous["bundle"]["execution_id"] == bundle["execution_id"]:
+        nested = previous and previous["reference"] == reference
+        try:
+            # An input admitted by an earlier version may still point at a
+            # shared session. Never hydrate that transcript on recovery.
+            if event.metadata.get("inkbox_prepared") and event.source.thread_id != _thread_id(reference):
+                raise ContextUnavailable("Conversation session changed")
+            if not nested:
+                bundle = await _refresh(adapter, reference)
+        except ContextUnavailable:
+            event._inkbox_context_unavailable = True
+            raise
+        if nested:
             yield
             return
-        hints = getattr(adapter, "_conversation_hints", {}).pop(_hint_key(bundle), {}).copy()
-        # Older queues can contain snapshots from a previous process. Only the
-        # current admission may contribute background to the model request.
-        bundle = {**bundle, **{key: [] for key in _HINTS}, "history": hints.pop("history", [])}
         if not getattr(adapter, "_contact_memories_enabled", True):
-            hints = {**hints, "memories": []}
+            bundle = {**bundle, "memories": []}
         if event.source.chat_type == "group":
-            hints = {}
+            bundle = {**bundle, "facts": [], "memories": [], "recent": []}
         claimed = getattr(event, "_claimed_owner", None)
         sid = str(claimed[0]) if claimed else None
         history = []
@@ -186,9 +245,9 @@ def model_turn(adapter, event):
             identity = canonical_identity(event.source, runner=owner)
             authority = authority_for_home(owner, identity.runtime_home)
             history, retired = _native_rows(authority.db, sid)
+            history = _with_receipts(adapter, event, sid, history, retired=retired)
             bundle = {**bundle, "history": [m for m in bundle["history"] if m["id"] not in retired]}
-            history = _with_receipts(adapter, event, sid, history)
-        active = {"bundle": {**bundle, **hints}, "session": sid, "history": history if sid else None, "turn_id": None}
+        active = {"reference": reference, "bundle": bundle, "session": sid, "history": history if sid else None, "turn_id": None}
     token = _turn.set(active)
     try:
         yield
@@ -198,25 +257,35 @@ def model_turn(adapter, event):
         _turn.reset(token)
 
 
-def _with_receipts(adapter, event, sid, rows):
+def _with_receipts(adapter, event, sid, rows, *, retired=None):
     """Resolve native echoes only against the same active turn and confirmed delivery."""
     journal = getattr(adapter, "_native_turns", None)
-    if journal is None:
-        return rows
     sent = {}
-    for entry in journal.rows.values():
+    if hasattr(adapter, "_conversation_state"):
+        admissions = adapter._conversation_state().row(str(event.source.chat_id)).get("native_admissions", {})
+        for source, record in admissions.items():
+            if record.get("receipt", {}).get("session_id") == sid and record.get("sent"):
+                sent[source] = record["sent"]
+    for entry in journal.rows.values() if journal else ():
         if entry["chat_id"] != str(event.source.chat_id):
             continue
         for turn in entry["turns"]:
-            if turn.get("session_id") == sid and turn.get("sent"):
+            # The temporary tools binding is cleared on restart. The native
+            # admission still identifies the session that produced this reply.
+            receipt = turn.get("native_admission", {}).get("receipt", {})
+            if receipt.get("session_id", turn.get("session_id")) == sid and turn.get("sent"):
                 sent[turn["id"]] = turn["sent"]
+    if retired is not None:
+        retired.update(reply["message_id"] for source, reply in sent.items() if source in retired)
     active = None
     result = []
     for row in rows:
         if row.get("role") == "user":
             active = sent.get(row.get("message_id"))
         elif (active and row.get("role") == "assistant" and not row.get("message_id")
-              and row.get("content") == active["content"]):
+              and isinstance(row.get("content"), str)
+              and (row["content"] == active.get("content")
+                   or hashlib.sha256(row["content"].encode()).hexdigest() == active.get("digest"))):
             row = {**row, "message_id": active["message_id"]}
             active = None
         result.append(row)

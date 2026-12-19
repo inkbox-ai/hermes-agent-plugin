@@ -535,3 +535,30 @@ def test_previous_positive_fence_does_not_block_fencing_later_turn(factory, tmp_
         assert second["state"] == "quarantined" and second["fenced"]
         await value.queue.close()
     asyncio.run(run())
+
+
+def test_managed_receipt_waits_for_its_queued_turn(factory, tmp_path, monkeypatch):
+    from inkbox_plugin import hosted_conversation, managed_work
+
+    async def run():
+        gate = asyncio.Event()
+        value = await harness(factory, tmp_path, gate=gate)
+        try:
+            msg = receipt(1)
+            msg.metadata["inkbox_history"] = {"scope_revision": "scope"}
+            monkeypatch.setattr(hosted_conversation, "_thread_id", lambda reference: "scoped")
+            work = managed_work.DeliveryWork()
+            with managed_work.scope((work,)):
+                assert await value.queue.accept(msg)
+            work.seal()
+            await started(value)
+            assert not work.done.done()
+            assert value.inputs[0].source.thread_id == "scoped"
+            gate.set()
+            await settle(value.queue)
+            assert await asyncio.wait_for(work.done, 1)
+            assert not value.queue._managed_turns
+        finally:
+            gate.set()
+            await value.queue.close()
+    asyncio.run(run())
