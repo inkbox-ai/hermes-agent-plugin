@@ -546,14 +546,20 @@ def test_managed_receipt_waits_for_its_queued_turn(factory, tmp_path, monkeypatc
         try:
             msg = receipt(1)
             msg.metadata["inkbox_history"] = {"scope_revision": "scope"}
-            monkeypatch.setattr(hosted_conversation, "_thread_id", lambda reference: "scoped")
+            async def refresh(adapter, reference, *, pending):
+                assert pending
+                return {**reference, "scope_revision": "rotated", "facts": ["private"]}
+            monkeypatch.setattr(hosted_conversation, "_refresh", refresh)
+            monkeypatch.setattr(hosted_conversation, "_thread_id", lambda reference: reference["scope_revision"])
             work = managed_work.DeliveryWork()
             with managed_work.scope((work,)):
                 assert await value.queue.accept(msg)
             work.seal()
             await started(value)
             assert not work.done.done()
-            assert value.inputs[0].source.thread_id == "scoped"
+            assert value.inputs[0].source.thread_id == "rotated"
+            assert "private" not in json.dumps(value.queue.rows)
+            assert value.inputs[0].metadata["inkbox_reply_route"]["thread_id"] is None
             gate.set()
             await settle(value.queue)
             assert await asyncio.wait_for(work.done, 1)

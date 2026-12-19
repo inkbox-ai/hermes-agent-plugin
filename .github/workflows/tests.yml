@@ -112,6 +112,23 @@ jobs:
             --import-mode=importlib \
             "$GITHUB_WORKSPACE/tests/contract" -v
 
+      - name: Check out the conversation SDK for native recovery tests
+        uses: actions/checkout@v7
+        with:
+          repository: inkbox-ai/inkbox
+          ref: 767cb60af24b0b922d6f410914ae52c95d14a937
+          path: .conversation-sdk
+          persist-credentials: false
+
+      - name: Require conversation support on the pinned Hermes host
+        env:
+          PYTHONPATH: ${{ github.workspace }}/.upstream-hermes:${{ github.workspace }}/.conversation-sdk/sdk/python
+          HERMES_HOME: ${{ runner.temp }}/hermes-conversation-home
+          HERMES_RUNTIME_DIR: ''
+        run: |
+          .venv/bin/python -c 'import inkbox.conversation, inkbox.conversation_delivery, hermes_state, hermes_cli.middleware'
+          .venv/bin/python -m pytest -q tests/test_hosted_conversation.py tests/test_native_turns.py
+
       - name: Verify Hermes plugin security scan
         working-directory: ${{ runner.temp }}
         env:

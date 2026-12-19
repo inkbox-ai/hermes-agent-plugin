@@ -112,14 +112,14 @@ class ContextUnavailable(RuntimeError):
     """The current source could not be authorized before model submission."""
 
 
-async def _refresh(adapter, reference):
+async def _refresh(adapter, reference, *, pending=False, retry=True):
     """Recheck the claimed source, including deliveries recovered after restart."""
     import aiohttp
 
     path = "/api/v1/identities/" + quote(adapter._identity_handle, safe="") + "/hosting/conversation-context"
     request = {"activation_id": reference["activation_id"], "event_id": reference["trigger_id"]}
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as client:
-        for delay in (0, 1, 5, 15):
+        for delay in ((0, 1, 5, 15) if retry else (0,)):
             if delay:
                 await asyncio.sleep(delay)
             try:
@@ -137,7 +137,10 @@ async def _refresh(adapter, reference):
             try:
                 bundle = verified_bundle(envelope, mode="persistent", identity_id=str(adapter._identity_id),
                                          activation_id=adapter._managed_receiver.inbox.activation_id)
-                if _reference(bundle) == {**reference, "truncated": bundle["truncated"]}:
+                expected = {**reference, "truncated": bundle["truncated"]}
+                if pending:
+                    expected["scope_revision"] = bundle["scope_revision"]
+                if _reference(bundle) == expected:
                     return bundle
             except (AttributeError, KeyError, TypeError, ValueError):
                 pass
@@ -204,6 +207,22 @@ def scope_thread(event):
         event.source.thread_id = _thread_id(_reference(bundle))
 
 
+async def refresh_pending(adapter, event):
+    """Move only unadmitted work. The original reply address stays immutable."""
+    stored = (event.metadata or {}).get(_HISTORY)
+    if not stored or not event.metadata.get("inkbox_prepared"):
+        return False
+    reference = _reference(stored)
+    if event.source.thread_id != _thread_id(reference):
+        raise ContextUnavailable("Conversation session changed")
+    bundle = await _refresh(adapter, reference, pending=True)
+    if bundle["scope_revision"] == reference["scope_revision"]:
+        return False
+    event.metadata[_HISTORY] = _reference(bundle)
+    scope_thread(event)
+    return True
+
+
 @asynccontextmanager
 async def model_turn(adapter, event):
     """Scope hydration to the actual claimed turn, including the model worker thread."""
@@ -223,17 +242,14 @@ async def model_turn(adapter, event):
             if event.metadata.get("inkbox_prepared") and event.source.thread_id != _thread_id(reference):
                 raise ContextUnavailable("Conversation session changed")
             if not nested:
-                bundle = await _refresh(adapter, reference)
+                await _refresh(adapter, reference)
         except ContextUnavailable:
             event._inkbox_context_unavailable = True
             raise
         if nested:
             yield
             return
-        if not getattr(adapter, "_contact_memories_enabled", True):
-            bundle = {**bundle, "memories": []}
-        if event.source.chat_type == "group":
-            bundle = {**bundle, "facts": [], "memories": [], "recent": []}
+        retired = set()
         claimed = getattr(event, "_claimed_owner", None)
         sid = str(claimed[0]) if claimed else None
         history = []
@@ -246,8 +262,8 @@ async def model_turn(adapter, event):
             authority = authority_for_home(owner, identity.runtime_home)
             history, retired = _native_rows(authority.db, sid)
             history = _with_receipts(adapter, event, sid, history, retired=retired)
-            bundle = {**bundle, "history": [m for m in bundle["history"] if m["id"] not in retired]}
-        active = {"reference": reference, "bundle": bundle, "session": sid, "history": history if sid else None, "turn_id": None}
+        active = {"reference": reference, "adapter": adapter, "group": event.source.chat_type == "group",
+                  "retired": retired, "session": sid, "history": history if sid else None, "turn_id": None}
     token = _turn.set(active)
     try:
         yield
@@ -323,7 +339,7 @@ def begin_model_turn(session_id, *, turn_id=None, parent_session_id=None, conver
             or current["session"] not in (None, session_id)):
         return
     rows = current["history"] if current["history"] is not None else conversation_history or []
-    current.update(session=session_id, turn_id=turn_id, known=_known(current["bundle"], rows))
+    current.update(session=session_id, turn_id=turn_id, history=rows)
 
 
 def inject_context(*, request, next_call, session_id="", turn_id=None, **kwargs):
@@ -338,10 +354,30 @@ def inject_context(*, request, next_call, session_id="", turn_id=None, **kwargs)
     index = next((i for i in reversed(range(len(messages))) if isinstance(messages[i], dict) and messages[i].get("role") == "user"), None)
     if index is None:
         return next_call(request)
-    if "context" not in current:
-        current["context"] = _context(_prepare(current["bundle"], known=current["known"]))
-    if current["context"]:
-        messages.insert(index, {"role": "user", "content": current["context"]})
+    # Hermes runs synchronous provider middleware in a model worker. Never
+    # reuse a projection across tool calls, even when the session key is stable.
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        pass
+    else:
+        # A synchronous hook on the gateway loop cannot wait for network I/O.
+        return next_call(request)
+    adapter = current["adapter"]
+    try:
+        bundle = asyncio.run(_refresh(adapter, current["reference"], retry=False))
+    except ContextUnavailable:
+        return next_call(request)
+    if not current:
+        return next_call(request)
+    if current["group"]:
+        bundle = {**bundle, "facts": [], "memories": [], "recent": []}
+    elif not getattr(adapter, "_contact_memories_enabled", True):
+        bundle = {**bundle, "memories": []}
+    bundle = {**bundle, "history": [m for m in bundle["history"] if m["id"] not in current["retired"]]}
+    context = _context(_prepare(bundle, known=_known(bundle, current["history"])))
+    if context:
+        messages.insert(index, {"role": "user", "content": context})
     return next_call({**request, key: messages})
 
 

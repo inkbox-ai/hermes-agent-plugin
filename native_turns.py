@@ -450,6 +450,26 @@ class NativeTurns(CompanionReceiver):
                 continue
             if row.get("blocked") or "submitting" in row.get("controls", {}).values():
                 return
+            from .hosted_conversation import ContextUnavailable, refresh_pending
+            if not turn.get("native_admission"):
+                try:
+                    moved = await refresh_pending(self.adapter, event)
+                except ContextUnavailable:
+                    if turn["state"] == "pending":
+                        turn.update(state="cancelled", fenced=True, error_code="native_dispatch_failed",
+                                    rejected_unix_ms=int(time.time() * 1000))
+                        self._save(row)
+                        self._release_context(row, turn)
+                    continue
+                if moved and turn["state"] == "pending":
+                    turn["event"]["source"]["thread_id"] = event.source.thread_id
+                    turn["event"]["metadata"] = copy.deepcopy(event.metadata)
+                    self._save(row)
+                    await self._wait_for_idle(event)
+                if turn["state"] != "pending" or self.closed:
+                    continue
+                if row.get("blocked") or "submitting" in row.get("controls", {}).values() or self.active.get(row["chat_id"]):
+                    return
             self._require_owner()
             turn["state"] = "running"
             self._save(row)

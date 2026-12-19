@@ -141,16 +141,16 @@ def test_persistent_provider_copy_only(known_count, monkeypatch):
     async def run():
         async with hosted.model_turn(adapter, msg):
             hosted.begin_model_turn("session", turn_id="turn", conversation_history=rows)
-            sent = submit()
+            sent = await asyncio.to_thread(submit)
             text = json.dumps(sent)
             assert text.index("Friday") < text.index("Three?") < text.index("Yes.") < text.index("Book?")
             assert all(text.count(value) == 1 for value in ("Friday", "Three?", "Yes.", "FACT", "OTHER", "MEMORY", "Book?"))
             assert submit("other") == original
             async with hosted.model_turn(adapter, msg):
-                assert submit() == sent
+                assert await asyncio.to_thread(submit) == sent
         assert submit() == wire == original
     asyncio.run(run())
-    refresh.assert_awaited_once_with(adapter, msg.metadata["inkbox_history"])
+    assert refresh.await_count == 3
 
 
 def test_active_session_only_and_confirmed_outbound():
@@ -369,9 +369,17 @@ def test_refresh_rechecks_the_whole_binding_and_never_follows_redirects(monkeypa
             responses.append((status, None))
             with pytest.raises(hosted.ContextUnavailable):
                 await hosted._refresh(adapter, reference)
+        moved = deepcopy(original)
+        moved["hosted_delivery"]["conversation"]["scope_revision"] = "changed"
+        responses.append((200, moved))
+        assert (await hosted._refresh(adapter, reference, pending=True))["scope_revision"] == "changed"
         for key in ("organization_id", "scope_revision", "execution_id"):
             invalid = deepcopy(original)
             invalid["hosted_delivery"]["conversation"][key] = "other"
+            if key != "scope_revision":
+                responses.append((200, invalid))
+                with pytest.raises(hosted.ContextUnavailable):
+                    await hosted._refresh(adapter, reference, pending=True)
             responses.append((200, invalid))
             with pytest.raises(hosted.ContextUnavailable):
                 await hosted._refresh(adapter, reference)
@@ -396,3 +404,39 @@ def test_recovered_shared_session_stops_before_refresh(monkeypatch):
         assert msg._inkbox_context_unavailable
     asyncio.run(run())
     refresh.assert_not_awaited()
+
+
+def test_provider_rechecks_memory_after_tool_call(monkeypatch):
+    bundle = event("persistent")["hosted_delivery"]["conversation"]
+    adapter = NS(_identity_id="identity", _managed_receiver=NS(inbox=NS(activation_id=bundle["activation_id"])))
+    msg = NS(metadata={"inkbox_history": hosted._reference(bundle)}, source=NS(chat_type="dm"))
+    refresh = AsyncMock(side_effect=[bundle, bundle, {**bundle, "facts": [], "memories": []}, hosted.ContextUnavailable()])
+    monkeypatch.setattr(hosted, "_refresh", refresh)
+    request = {"input": [{"role": "user", "content": "Book?"}]}
+
+    async def submit():
+        return await asyncio.to_thread(hosted.inject_context, request=request, session_id="sid", turn_id="turn",
+                                       next_call=lambda wire: json.dumps(wire))
+
+    async def run():
+        async with hosted.model_turn(adapter, msg):
+            hosted.begin_model_turn("sid", turn_id="turn")
+            assert "MEMORY" in await submit()
+            later = await submit()
+            assert "Friday" in later and "MEMORY" not in later and "FACT" not in later
+            assert await submit() == json.dumps(request)
+    asyncio.run(run())
+
+
+def test_pending_rotation_preserves_source_and_strips_hints(monkeypatch):
+    bundle = event("persistent")["hosted_delivery"]["conversation"]
+    adapter = NS(_identity_id="identity", _managed_receiver=NS(inbox=NS(activation_id=bundle["activation_id"])))
+    msg = NS(metadata={"inkbox_history": hosted._reference(bundle), "inkbox_prepared": True,
+                       "inkbox_reply_route": {"thread_id": "original"}}, source=NS(chat_type="dm"))
+    hosted.scope_thread(msg)
+    old = msg.source.thread_id
+    monkeypatch.setattr(hosted, "_refresh", AsyncMock(return_value={**bundle, "scope_revision": "unlinked"}))
+    assert asyncio.run(hosted.refresh_pending(adapter, msg))
+    assert msg.source.thread_id != old
+    assert msg.metadata["inkbox_reply_route"]["thread_id"] == "original"
+    assert "MEMORY" not in json.dumps(msg.metadata)
