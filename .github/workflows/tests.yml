@@ -116,7 +116,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: inkbox-ai/inkbox
-          ref: 767cb60af24b0b922d6f410914ae52c95d14a937
+          ref: 528164df5dd6b71dbd6b26deef1f6839055a062a
           path: .conversation-sdk
           persist-credentials: false
 
