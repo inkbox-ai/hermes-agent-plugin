@@ -2277,12 +2277,13 @@ class InkboxAdapter(BasePlatformAdapter):
                     and (event.metadata or {}).get("inkbox_prepared")):
                 # Wait outside the host ledger so queued direct turns can still
                 # move to a newly authorized session before producer admission.
-                while True:
-                    key = self._event_session_key(event)
-                    while key in getattr(self, "_active_sessions", {}):
-                        await asyncio.sleep(.05)
-                    if not await hosted_conversation.refresh_pending(self, event):
-                        break
+                with managed_work.preparing(event.metadata["inkbox_history"]["trigger_id"]):
+                    while True:
+                        key = self._event_session_key(event)
+                        while key in getattr(self, "_active_sessions", {}):
+                            await asyncio.sleep(.05)
+                        if not await hosted_conversation.refresh_pending(self, event):
+                            break
             return await dispatch(self, event)
         await remember_plain_voice(self, event)
         return await super().handle_message(event)

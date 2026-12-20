@@ -112,14 +112,18 @@ class ContextUnavailable(RuntimeError):
     """The current source could not be authorized before model submission."""
 
 
-async def _refresh(adapter, reference, *, pending=False, retry=True):
+async def _refresh(adapter, reference, *, pending=False, provider_call=False):
     """Recheck the claimed source, including deliveries recovered after restart."""
     import aiohttp
 
     path = "/api/v1/identities/" + quote(adapter._identity_handle, safe="") + "/hosting/conversation-context"
     request = {"activation_id": reference["activation_id"], "event_id": reference["trigger_id"]}
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as client:
-        for delay in ((0, 1, 5, 15) if retry else (0,)):
+    # The synchronous provider worker rechecks after every tool call. Give
+    # transient errors one short retry without blocking it for the full
+    # admission retry schedule.
+    timeout = aiohttp.ClientTimeout(total=4 if provider_call else 20)
+    async with aiohttp.ClientSession(timeout=timeout) as client:
+        for delay in ((0, .25) if provider_call else (0, 1, 5, 15)):
             if delay:
                 await asyncio.sleep(delay)
             try:
@@ -365,7 +369,7 @@ def inject_context(*, request, next_call, session_id="", turn_id=None, **kwargs)
         return next_call(request)
     adapter = current["adapter"]
     try:
-        bundle = asyncio.run(_refresh(adapter, current["reference"], retry=False))
+        bundle = asyncio.run(_refresh(adapter, current["reference"], provider_call=True))
     except ContextUnavailable:
         return next_call(request)
     if not current:

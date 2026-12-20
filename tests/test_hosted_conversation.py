@@ -365,6 +365,15 @@ def test_refresh_rechecks_the_whole_binding_and_never_follows_redirects(monkeypa
         monkeypatch.setattr(asyncio, "sleep", AsyncMock())
         responses.extend([(503, None), (200, changed)])
         assert await hosted._refresh(adapter, reference) == changed["hosted_delivery"]["conversation"]
+        responses.extend([(503, None), (200, changed)])
+        assert (await hosted._refresh(adapter, reference, provider_call=True))["facts"] == ["Updated"]
+        responses.extend([(503, None), (503, None)])
+        with pytest.raises(hosted.ContextUnavailable):
+            await hosted._refresh(adapter, reference, provider_call=True)
+        responses.append((410, None))
+        with pytest.raises(hosted.ContextUnavailable):
+            await hosted._refresh(adapter, reference, provider_call=True)
+        assert not responses
         for status in (302, 401, 410, 200):
             responses.append((status, None))
             with pytest.raises(hosted.ContextUnavailable):
@@ -425,6 +434,7 @@ def test_provider_rechecks_memory_after_tool_call(monkeypatch):
             later = await submit()
             assert "Friday" in later and "MEMORY" not in later and "FACT" not in later
             assert await submit() == json.dumps(request)
+            assert refresh.await_args.kwargs == {"provider_call": True}
     asyncio.run(run())
 
 
@@ -440,3 +450,103 @@ def test_pending_rotation_preserves_source_and_strips_hints(monkeypatch):
     assert msg.source.thread_id != old
     assert msg.metadata["inkbox_reply_route"]["thread_id"] == "original"
     assert "MEMORY" not in json.dumps(msg.metadata)
+
+
+def test_restart_during_busy_session_or_refresh_replays_only_before_dispatch(tmp_path, monkeypatch):
+    import sqlite3
+
+    from aiohttp import web
+    from inkbox.managed_inbox import ManagedInbox
+    from inkbox_plugin import native_envelope
+    from inkbox_plugin.adapter import InkboxAdapter
+    from inkbox_plugin.managed_ingress import ManagedIngress
+    from inkbox_plugin.managed_work import spawn
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(native_envelope, "eligible", lambda *_: True)
+
+    async def scenario():
+        adapter = object.__new__(InkboxAdapter)
+        adapter._seen_request_ids, adapter._inflight_request_ids = {}, {}
+        adapter._base_url, adapter._identity_id = "https://example.invalid", "identity"
+        value = event("persistent", "sms")
+        value.update(event_type="text.received", data={"text_message": value["data"]["message"]})
+        activation = value["hosted_delivery"]["activation_id"]
+        event_id = value["id"]
+        adapter._active_sessions = {"session": object()}
+        busy, refreshing, admitted = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        tasks = []
+
+        def session_key(_):
+            busy.set()
+            return "session"
+
+        async def refresh(*_):
+            refreshing.set()
+            await release.wait()
+            return False
+
+        async def dispatch(*_):
+            admitted.set()
+            await finish.wait()
+
+        async def route(_kind, payload):
+            assert not adapter._dedup_begin(event_id)
+            msg = NS(metadata={"inkbox_prepared": True}, raw_message=payload)
+            hosted.attach(adapter, msg)
+            tasks.append(spawn(adapter.handle_message(msg), admitted=lambda: admitted.is_set()))
+            adapter._dedup_commit(event_id)
+            return web.Response(status=200)
+
+        adapter._event_session_key = session_key
+        adapter._route_inkbox_event = route
+        adapter._record_companion_delivery_failure = lambda _: None
+        monkeypatch.setattr(hosted, "refresh_pending", refresh)
+        monkeypatch.setattr(native_envelope, "dispatch", dispatch)
+        release, finish = asyncio.Event(), asyncio.Event()
+        for stage in (busy, refreshing, admitted):
+            receiver = adapter._managed_receiver = ManagedIngress(adapter, activation)
+            try:
+                if stage is busy:
+                    hosted.admit(adapter, value)
+                else:
+                    assert receiver.inbox.summary()["pending"] == 1
+                receiver.start()
+                await asyncio.wait_for(stage.wait(), 2)
+                assert receiver.inbox.claim() is None
+                # Reopen a crash image, without running ingress shutdown handlers.
+                snapshot = tmp_path / f"snapshot-{len(tasks)}.db"
+                db = sqlite3.connect(snapshot)
+                try:
+                    receiver.inbox.db.backup(db)
+                finally:
+                    db.close()
+                snapshot.chmod(0o600)
+                recovered = ManagedInbox(snapshot, activation)
+                try:
+                    claim = recovered.claim()
+                    if stage is admitted:
+                        assert claim is None
+                    else:
+                        assert claim[0] == event_id
+                finally:
+                    recovered.close()
+            finally:
+                await receiver.close()
+            if stage is busy:
+                adapter._active_sessions.clear()
+            if stage is refreshing:
+                release.set()
+            if stage is not admitted:
+                assert tasks[-1].cancelled()
+        finish.set()
+        await tasks[-1]
+        assert len(tasks) == 3
+        receiver = ManagedIngress(adapter, activation)
+        try:
+            assert receiver.inbox.claim() is None
+            assert receiver.inbox.accept(value)["state"] == "unknown"
+        finally:
+            await receiver.close()
+
+    asyncio.run(scenario())

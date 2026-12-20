@@ -66,7 +66,7 @@ class ManagedIngress:
                             await self.gateway._companion.accept(live)
                         completed = True
                     else:
-                        work = DeliveryWork()
+                        work = DeliveryWork(self.inbox, event_id)
                         with scope((work,)), delivery(self.gateway, payload) as live:
                             response = await self.gateway._route_inkbox_event(live['event_type'], live)
                         work.seal()
@@ -86,7 +86,16 @@ class ManagedIngress:
                 completed = False
                 retry = work is not None and not work.parts and not work.admitted and work.rejection is None
             finally:
-                if completed:
+                if work is not None and work.preparing is not None:
+                    # Invalidate the waiter before yielding. Even if cancellation
+                    # is suppressed, its token can no longer admit a turn.
+                    waiter = work.preparing
+                    self.inbox.defer(event_id, delay_seconds=0)
+                    for key in work.keys:
+                        self.gateway._dedup_rollback(key)
+                    waiter.cancel()
+                    await asyncio.gather(waiter, return_exceptions=True)
+                elif completed:
                     self.inbox.finish(event_id, completed=True)
                 else:
                     self.settle(event_id, work, status, failure, rejection, retry)

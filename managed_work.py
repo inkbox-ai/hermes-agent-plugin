@@ -72,7 +72,10 @@ def describe(error):
 
 
 class DeliveryWork:
-    def __init__(self):
+    def __init__(self, inbox=None, event_id=None):
+        self.inbox = inbox
+        self.event_id = event_id
+        self.preparing = None
         self.parts = set()
         self.spawned = 0
         self.failed = False
@@ -116,6 +119,33 @@ def scope(work):
         yield
     finally:
         _current.reset(token)
+
+
+@contextmanager
+def preparing(event_id):
+    """Allow restart only while the sole handler waits before native admission."""
+    owners = _current.get()
+    task = asyncio.current_task()
+    if len(owners) != 1 or owners[0].inbox is None:
+        yield
+        return
+    work = owners[0]
+    if work.event_id != event_id or work.admitted or work.parts != {task}:
+        yield
+        return
+    token = work.inbox.begin_preparation(event_id)
+    work.preparing = task
+    try:
+        yield
+    except asyncio.CancelledError:
+        # Leave the replay marker for ingress shutdown, even when the
+        # handler gets cancelled before the ingress loop.
+        raise
+    except Exception:
+        work.preparing = None
+        raise
+    work.preparing = None
+    work.inbox.end_preparation(event_id, token)
 
 
 def remember(key):
