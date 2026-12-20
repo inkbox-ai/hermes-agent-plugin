@@ -121,13 +121,17 @@ jobs:
           persist-credentials: false
 
       - name: Require conversation support on the pinned Hermes host
+        # The flat plugin checkout has a tools.py that shadows the host tools package.
+        working-directory: ${{ runner.temp }}
         env:
           PYTHONPATH: ${{ github.workspace }}/.upstream-hermes:${{ github.workspace }}/.conversation-sdk/sdk/python
           HERMES_HOME: ${{ runner.temp }}/hermes-conversation-home
           HERMES_RUNTIME_DIR: ''
         run: |
-          .venv/bin/python -c 'import inkbox.conversation, inkbox.conversation_delivery, hermes_state, hermes_cli.middleware'
-          .venv/bin/python -m pytest -q tests/test_hosted_conversation.py tests/test_native_turns.py
+          "$GITHUB_WORKSPACE/.venv/bin/python" -c 'import inkbox.conversation, inkbox.conversation_delivery, hermes_state, hermes_cli.middleware'
+          "$GITHUB_WORKSPACE/.venv/bin/python" -m pytest -q \
+            --rootdir="$GITHUB_WORKSPACE" --override-ini pythonpath= --import-mode=importlib \
+            "$GITHUB_WORKSPACE/tests/test_hosted_conversation.py" "$GITHUB_WORKSPACE/tests/test_native_turns.py"
 
       - name: Verify Hermes plugin security scan
         working-directory: ${{ runner.temp }}
