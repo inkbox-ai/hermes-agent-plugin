@@ -100,13 +100,21 @@ def test_current_access_checked_on_every_attempt(gateway, router):
     post.assert_not_called()
 
 
-def test_recipient_reply_is_a_definite_rejection(gateway, router):
+@pytest.mark.parametrize("condition", [None, "recipient_reply", "configuration"])
+def test_unanswered_limit_is_a_definite_rejection(gateway, router, condition):
     from inkbox.exceptions import InkboxAPIError
 
     adapter, post = gateway()
-    post.side_effect = InkboxAPIError(429, {"error": "whatsapp_unanswered_message_limit", "private": "sensitive"})
+    detail = {"error": "whatsapp_unanswered_message_limit", "private": "sensitive"}
+    if condition:
+        detail["retry_condition"] = condition
+    post.side_effect = InkboxAPIError(429, detail)
     result = asyncio.run(adapter.send(CHAT, "result", metadata=router()))
     assert not result.success and adapter._send_retry_is_final(result)
-    assert result.raw_response["retry_condition"] == "recipient_reply"
+    assert result.raw_response["retry_condition"] == (condition or "recipient_reply")
+    if condition == "configuration":
+        assert "configuration" in result.error and "reply" not in result.error
+    else:
+        assert "recipient reply" in result.error
     assert result.raw_response["inkbox_rejected"] is True
     assert "sensitive" not in str(result)

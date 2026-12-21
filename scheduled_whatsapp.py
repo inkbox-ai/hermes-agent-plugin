@@ -86,8 +86,13 @@ async def send(adapter, chat, content, metadata):
         return SendResult(success=True, message_id=str(field(result, "id")))
     except Exception as exc:
         from .whatsapp import public_quota_error
-        if public_quota_error(exc).get("error") == "whatsapp_unanswered_message_limit":
-            return SendResult(success=False, error="WhatsApp delivery requires a recipient reply",
-                              raw_response={"inkbox_no_retry": True, "inkbox_rejected": True,
-                                            "error": "whatsapp_unanswered_message_limit", "retry_condition": "recipient_reply"})
+        quota = public_quota_error(exc)
+        if quota.get("error") == "whatsapp_unanswered_message_limit":
+            configured = quota.get("retry_condition") == "configuration"
+            error = ("WhatsApp delivery blocked by the current configuration" if configured
+                     else "WhatsApp delivery requires a recipient reply")
+            return SendResult(success=False, error=error, raw_response={
+                "inkbox_no_retry": True, "inkbox_rejected": True, "error": quota["error"],
+                "retry_condition": "configuration" if configured else "recipient_reply",
+            })
         return rejected("Scheduled WhatsApp send unconfirmed")
