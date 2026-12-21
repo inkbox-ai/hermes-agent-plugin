@@ -46,6 +46,21 @@ jobs:
       - name: Run unit tests
         run: .venv/bin/python -m pytest -v
 
+      - name: Check out the conversation SDK for offline recovery tests
+        uses: actions/checkout@v7
+        with:
+          repository: inkbox-ai/inkbox
+          ref: 3f8ae2d4d1ab455b82ac863a1b648bf84ae6867a
+          path: .conversation-sdk
+          persist-credentials: false
+
+      - name: Exercise conversation recovery without the Hermes host
+        env:
+          PYTHONPATH: ${{ github.workspace }}/.conversation-sdk/sdk/python
+        run: |
+          .venv/bin/python -c 'import inkbox.conversation, inkbox.conversation_delivery'
+          .venv/bin/python -m pytest -q tests/test_hosted_conversation.py -k 'restart or group_refresh_failure'
+
   whatsapp-groups-sdk:
     runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
