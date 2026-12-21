@@ -452,7 +452,8 @@ def test_pending_rotation_preserves_source_and_strips_hints(monkeypatch):
     assert "MEMORY" not in json.dumps(msg.metadata)
 
 
-def test_restart_during_busy_session_or_refresh_replays_only_before_dispatch(tmp_path, monkeypatch):
+@pytest.mark.parametrize("group", [False, True])
+def test_restart_replays_only_before_admission(tmp_path, monkeypatch, group):
     import sqlite3
 
     from aiohttp import web
@@ -460,7 +461,7 @@ def test_restart_during_busy_session_or_refresh_replays_only_before_dispatch(tmp
     from inkbox_plugin import native_envelope
     from inkbox_plugin.adapter import InkboxAdapter
     from inkbox_plugin.managed_ingress import ManagedIngress
-    from inkbox_plugin.managed_work import spawn
+    from inkbox_plugin.managed_work import begin_admission
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr(native_envelope, "eligible", lambda *_: True)
@@ -474,12 +475,19 @@ def test_restart_during_busy_session_or_refresh_replays_only_before_dispatch(tmp
         activation = value["hosted_delivery"]["activation_id"]
         event_id = value["id"]
         adapter._active_sessions = {"session": object()}
-        busy, refreshing, admitted = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        adapter._background_tasks = set()
+        busy, refreshing, dispatching, admitted = (asyncio.Event() for _ in range(4))
         tasks = []
 
         def session_key(_):
-            busy.set()
+            if not group:
+                busy.set()
             return "session"
+
+        async def wait_group(key):
+            if key in adapter._active_sessions:
+                busy.set()
+                await asyncio.Event().wait()
 
         async def refresh(*_):
             refreshing.set()
@@ -487,24 +495,30 @@ def test_restart_during_busy_session_or_refresh_replays_only_before_dispatch(tmp
             return False
 
         async def dispatch(*_):
+            dispatching.set()
+            await submit.wait()
+            begin_admission()
             admitted.set()
             await finish.wait()
 
         async def route(_kind, payload):
             assert not adapter._dedup_begin(event_id)
-            msg = NS(metadata={"inkbox_prepared": True}, raw_message=payload)
-            hosted.attach(adapter, msg)
-            tasks.append(spawn(adapter.handle_message(msg), admitted=lambda: admitted.is_set()))
+            msg = NS(metadata={"inkbox_prepared": True, "inkbox_reply_route": {"mode": "sms"}},
+                     source=NS(chat_type="group" if group else "dm", chat_id="thread"),
+                     message_id="live", raw_message=payload)
+            tasks.append(await adapter._enqueue(msg))
             adapter._dedup_commit(event_id)
             return web.Response(status=200)
 
         adapter._event_session_key = session_key
+        adapter._wait_group_session_idle = wait_group
+        adapter._interrupt_normal_group_turn = AsyncMock(return_value=True)
         adapter._route_inkbox_event = route
         adapter._record_companion_delivery_failure = lambda _: None
         monkeypatch.setattr(hosted, "refresh_pending", refresh)
         monkeypatch.setattr(native_envelope, "dispatch", dispatch)
-        release, finish = asyncio.Event(), asyncio.Event()
-        for stage in (busy, refreshing, admitted):
+        release, submit, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        for stage in (busy, refreshing, dispatching, admitted):
             receiver = adapter._managed_receiver = ManagedIngress(adapter, activation)
             try:
                 if stage is busy:
@@ -537,11 +551,14 @@ def test_restart_during_busy_session_or_refresh_replays_only_before_dispatch(tmp
                 adapter._active_sessions.clear()
             if stage is refreshing:
                 release.set()
+            if stage is dispatching:
+                submit.set()
             if stage is not admitted:
                 assert tasks[-1].cancelled()
         finish.set()
         await tasks[-1]
-        assert len(tasks) == 3
+        assert len(tasks) == 4
+        assert adapter._interrupt_normal_group_turn.await_count == (4 if group else 0)
         receiver = ManagedIngress(adapter, activation)
         try:
             assert receiver.inbox.claim() is None
@@ -550,3 +567,195 @@ def test_restart_during_busy_session_or_refresh_replays_only_before_dispatch(tmp
             await receiver.close()
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("authorized", [False, True])
+def test_group_refresh_failure_retries_only_for_authorized_input(tmp_path, monkeypatch, authorized):
+    from aiohttp import web
+    from inkbox_plugin import managed_ingress, native_envelope
+    from inkbox_plugin.adapter import InkboxAdapter
+    from inkbox_plugin.managed_work import begin_admission
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(managed_ingress, "RETRY_DELAYS", (0,))
+    monkeypatch.setattr(native_envelope, "eligible", lambda *_: True)
+    refresh = AsyncMock(side_effect=[hosted.ContextUnavailable(), False])
+    monkeypatch.setattr(hosted, "refresh_pending", refresh)
+
+    async def scenario():
+        adapter = object.__new__(InkboxAdapter)
+        adapter._seen_request_ids, adapter._inflight_request_ids = {}, {}
+        adapter._base_url, adapter._identity_id = "https://example.invalid", "identity"
+        adapter._active_sessions, adapter._background_tasks = {}, set()
+        adapter._event_session_key = lambda _: "session"
+        adapter._interrupt_normal_group_turn = AsyncMock(return_value=authorized)
+        adapter._record_companion_delivery_failure = lambda _: None
+        value = event("persistent", "sms")
+        value.update(event_type="text.received", data={"text_message": value["data"]["message"]})
+        event_id = value["id"]
+        submitted, cancelled = asyncio.Event(), asyncio.Event()
+
+        if not authorized:
+            async def waiting(_key):
+                await asyncio.Event().wait()
+            adapter._wait_group_session_idle = waiting
+
+        async def dispatch(*_):
+            begin_admission()
+            submitted.set()
+
+        async def route(_kind, payload):
+            assert not adapter._dedup_begin(event_id)
+            msg = NS(metadata={"inkbox_prepared": True, "inkbox_reply_route": {"mode": "sms"}},
+                     source=NS(chat_type="group", chat_id="thread"), message_id="live", raw_message=payload)
+            task = await adapter._enqueue(msg)
+            task.add_done_callback(lambda done: done.cancelled() and cancelled.set())
+            adapter._dedup_commit(event_id)
+            return web.Response(status=200)
+
+        producer = AsyncMock(side_effect=dispatch)
+        monkeypatch.setattr(native_envelope, "dispatch", producer)
+        adapter._route_inkbox_event = route
+        receiver = adapter._managed_receiver = managed_ingress.ManagedIngress(adapter, value["hosted_delivery"]["activation_id"])
+        try:
+            hosted.admit(adapter, value)
+            receiver.start()
+            await asyncio.wait_for((submitted if authorized else cancelled).wait(), 3)
+            for _ in range(10):
+                await asyncio.sleep(0)
+            if not authorized:
+                assert receiver.inbox.accept(value)["state"] == "unknown"
+                assert receiver.inbox.claim() is None
+                refresh.assert_not_awaited()
+                producer.assert_not_awaited()
+                adapter._interrupt_normal_group_turn.assert_awaited_once()
+                return
+            assert receiver.inbox.accept(value)["state"] == "completed"
+            assert receiver.inbox.diagnostics(event_id)["admitted"] is False
+            assert refresh.await_count == adapter._interrupt_normal_group_turn.await_count == 2
+            producer.assert_awaited_once()
+        finally:
+            await receiver.close()
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("outcome", ["unwritten", "admitted", "retired", "same_owner", "hook", "shutdown", "late_commit"])
+def test_restart_inside_native_producer(tmp_path, monkeypatch, outcome):
+    import sqlite3
+    import sys
+    from contextlib import asynccontextmanager
+    from datetime import datetime, timezone
+
+    from inkbox_plugin import managed_work, native_envelope
+    from inkbox_plugin.adapter import InkboxAdapter
+    from inkbox_plugin.conversation import ConversationState
+    from inkbox_plugin.managed_ingress import ManagedIngress
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    ledger = sqlite3.connect(tmp_path / "ledger.db", isolation_level=None)
+    ledger.executescript("""
+        CREATE TABLE session_admissions(seq INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT);
+        CREATE TABLE runtime_epoch(singleton INTEGER PRIMARY KEY, epoch INTEGER);
+        INSERT INTO runtime_epoch VALUES(1, 1);
+    """)
+    db = NS(_read_one=lambda sql, args=(): ledger.execute(sql, args).fetchone())
+    authority = NS(db=db, profile_id="profile", epoch=1)
+
+    @asynccontextmanager
+    async def producer_scope(*_):
+        yield authority
+
+    entered = asyncio.Event()
+
+    async def producer(_adapter, msg):
+        assert msg.metadata == {} and msg.raw_message is None
+        ledger.execute("INSERT INTO session_admissions(request_id) VALUES('unrelated')")
+        if outcome in ("admitted", "retired"):
+            ledger.execute("INSERT INTO session_admissions(request_id) VALUES(?)", (msg.message_id,))
+        if outcome == "retired":
+            ledger.execute("DELETE FROM session_admissions WHERE request_id=?", (msg.message_id,))
+        entered.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setitem(sys.modules, "gateway.platforms.webhook_ingress",
+                        NS(producer_scope=producer_scope, admit_producer=producer))
+    monkeypatch.setitem(sys.modules, "gateway.session_authorities",
+                        NS(authority_for_profile_id=lambda _, profile: authority if profile == "profile" else None))
+    monkeypatch.setitem(sys.modules, "hermes_cli.lifecycle", NS(has_hook=lambda _: outcome == "hook"))
+
+    class Message(NS):
+        pass
+
+    def gateway():
+        adapter = object.__new__(InkboxAdapter)
+        adapter._identity_id, adapter._identity_handle = "identity", "sample"
+        adapter._base_url = "https://example.invalid"
+        adapter.gateway_runner = NS()
+        adapter._conversation_journal = ConversationState(tmp_path / "routes")
+        adapter._hosted_call_processing_data = lambda _: None
+        adapter._read_hosted_call_registry = lambda: {}
+        return adapter
+
+    async def scenario():
+        adapter = gateway()
+        value = event("persistent")
+        activation, event_id = value["hosted_delivery"]["activation_id"], value["id"]
+        receiver = adapter._managed_receiver = ManagedIngress(adapter, activation)
+        try:
+            hosted.admit(adapter, value)
+            reference = hosted._reference(value["hosted_delivery"]["conversation"])
+            msg = Message(message_id="live", text="Book?", media_urls=[], media_types=[],
+                          source=NS(chat_id="thread", is_bot=False, to_dict=lambda: {"chat_id": "thread"}),
+                          raw_message=value, channel_prompt=None, auto_skill=None, allow_gateway_control=False,
+                          timestamp=datetime.now(timezone.utc), metadata={"inkbox_history": reference,
+                          "inkbox_prepared": True, "inkbox_reply_route": {"chat_id": "thread"}})
+            adapter._conversation_state().remember("thread", "live", msg.metadata["inkbox_reply_route"])
+
+            async def dispatch():
+                with managed_work.preparing(event_id):
+                    await native_envelope.dispatch(adapter, msg)
+
+            if outcome in ("shutdown", "late_commit"):
+                async def route(*_):
+                    managed_work.spawn(dispatch(), admitted=lambda: False)
+                    return NS(status=200)
+                adapter._route_inkbox_event = route
+                adapter._record_companion_delivery_failure = lambda _: None
+                receiver.start()
+                await asyncio.wait_for(entered.wait(), 2)
+            else:
+                # Simulate process loss without running ingress shutdown.
+                assert receiver.inbox.claim()[0] == event_id
+                work = managed_work.DeliveryWork(receiver.inbox, event_id)
+                with managed_work.scope((work,)):
+                    task = managed_work.spawn(dispatch(), admitted=lambda: False)
+                await asyncio.wait_for(entered.wait(), 2)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                assert work.preparing is None
+        finally:
+            await receiver.close()
+
+        if outcome == "late_commit":
+            ledger.execute("INSERT INTO session_admissions(request_id) VALUES('live')")
+        if outcome != "same_owner":
+            authority.epoch = 2
+            ledger.execute("UPDATE runtime_epoch SET epoch=2")
+        adapter = gateway()
+        receiver = ManagedIngress(adapter, activation)
+        try:
+            claim = receiver.inbox.claim()
+            records = adapter._conversation_state().row("thread")["native_admissions"]
+            if outcome in ("unwritten", "shutdown"):
+                assert claim[0] == event_id and "live" not in records
+            else:
+                assert claim is None and "live" in records
+                assert receiver.inbox.accept(value)["state"] == "unknown"
+        finally:
+            await receiver.close()
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        ledger.close()

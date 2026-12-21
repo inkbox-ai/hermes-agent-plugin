@@ -2284,7 +2284,9 @@ class InkboxAdapter(BasePlatformAdapter):
                             await asyncio.sleep(.05)
                         if not await hosted_conversation.refresh_pending(self, event):
                             break
+                    return await dispatch(self, event)
             return await dispatch(self, event)
+        managed_work.begin_admission()
         await remember_plain_voice(self, event)
         return await super().handle_message(event)
 
@@ -10667,10 +10669,13 @@ class InkboxAdapter(BasePlatformAdapter):
                 await asyncio.sleep(0.05)
 
     async def _dispatch_group_event(self, event: MessageEvent, key: str, lane: dict) -> None:
-        async with lane["lock"]:
-            await self._wait_group_session_idle(key)
-            await self.handle_message(event)
-            await self._wait_group_session_idle(key)
+        history = (event.metadata or {}).get("inkbox_history")
+        pending = history and not getattr(event, "_inkbox_host_dispatched", False)
+        with managed_work.preparing(history["trigger_id"] if pending else None):
+            async with lane["lock"]:
+                await self._wait_group_session_idle(key)
+                await self.handle_message(event)
+                await self._wait_group_session_idle(key)
 
     async def _interrupt_normal_group_turn(self, event: MessageEvent, key: str) -> bool:
         """New ordinary input interrupts ordinary work, never a capture/recovery turn."""
@@ -10742,7 +10747,7 @@ class InkboxAdapter(BasePlatformAdapter):
         if lane:
             for task, event in list(lane["tasks"].items()):
                 if not getattr(event, "_gateway_accepted", False):
-                    task.cancel()
+                    managed_work.cancel_queued(task)
         await super().cancel_session_processing(session_key, **kwargs)
 
     async def _enqueue(self, event: MessageEvent) -> asyncio.Task:
@@ -10804,11 +10809,12 @@ class InkboxAdapter(BasePlatformAdapter):
         if lane is not None:
             async def interrupt_or_reject() -> None:
                 if not await self._interrupt_normal_group_turn(event, lane_key):
-                    task.cancel()
+                    managed_work.cancel_queued(task)
 
             # Native cancellation can wait for model/tool cleanup. Keep that
             # work off the signed webhook acknowledgement path.
-            interrupt_task = managed_work.spawn(interrupt_or_reject())
+            # Interrupting the previous turn never admits the waiting input.
+            interrupt_task = managed_work.background(interrupt_or_reject())
             self._background_tasks.add(interrupt_task)
 
             def interrupt_finished(done: asyncio.Task) -> None:

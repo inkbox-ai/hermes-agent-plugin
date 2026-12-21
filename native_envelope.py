@@ -245,6 +245,54 @@ async def remember_plain_voice(adapter, event):
         event._inkbox_plain_voice = True
 
 
+_LEDGER_POSITION = "COALESCE((SELECT seq FROM sqlite_sequence WHERE name='session_admissions'), 0)"
+
+
+def _admission_checkpoint(authority, event, record):
+    """Record the last committed sequence before entering the host producer."""
+    from hermes_cli.lifecycle import has_hook
+
+    # A consumer hook can handle or rewrite an input outside the native ledger.
+    if (not event.message_id or getattr(event, "edit_revision", None)
+            or has_hook("pre_gateway_dispatch") or has_hook("post_gateway_admission")):
+        return None
+    position = authority.db._read_one("SELECT " + _LEDGER_POSITION)[0]
+    return {"profile": authority.profile_id, "epoch": authority.epoch, "position": position,
+            "chat": str(event.source.chat_id), "request": str(event.message_id),
+            "digest": record["digest"], "scope": record["scope"]}
+
+
+def confirm_unadmitted(adapter, event_id, check):
+    """Recover only if a newer owner can account for every intervening write."""
+    from gateway.session_authorities import authority_for_profile_id
+
+    owner = getattr(adapter, "gateway_runner", None) or getattr(adapter._message_handler, "__self__", None)
+    authority = authority_for_profile_id(owner, check["profile"])
+    if (authority is None or authority.profile_id != check["profile"] or authority.epoch <= check["epoch"]
+            or check["scope"] != identity_scope(adapter)):
+        return False
+    # A deleted or retired admission leaves a gap in the AUTOINCREMENT
+    # sequence. Absence of the request alone would not prove non-admission.
+    position, count, matching, epoch = authority.db._read_one(
+        "SELECT " + _LEDGER_POSITION + ", COUNT(*), EXISTS(SELECT 1 FROM session_admissions WHERE request_id=?), "
+        "(SELECT epoch FROM runtime_epoch WHERE singleton=1) FROM session_admissions WHERE seq>?",
+        (check["request"], check["position"]))
+    if epoch != authority.epoch or matching or position - check["position"] != count:
+        return False
+    journal = adapter._conversation_state()
+    records = journal.row(check["chat"]).get("native_admissions", {})
+    prior = records.get(check["request"])
+    if prior is not None:
+        if (prior.get("receipt") or prior.get("rejection") or prior.get("scope") != check["scope"]
+                or prior.get("digest") != check["digest"]
+                or prior["event"]["metadata"]["inkbox_history"]["trigger_id"] != event_id):
+            return False
+        # A fresh authorization may select a new thread or timestamp.
+        del records[check["request"]]
+        journal.save(check["chat"])
+    return True
+
+
 async def dispatch(adapter, event):
     from gateway.platforms.webhook_ingress import admit_producer, producer_scope
     _prepare_media(event)
@@ -282,6 +330,11 @@ async def dispatch(adapter, event):
             raise AdmissionConflict("Native admission conflicts with its original journal turn")
         if prior is not None:
             record = prior
+        from .managed_work import begin_admission
+        if prior is None and slot[3]["kind"] == "ordinary" and has_history(event):
+            handoff = begin_admission(lambda: _admission_checkpoint(authority, event, record))
+        else:
+            handoff = begin_admission()
         slot[0][slot[1]] = record
         slot[2]()
         inputs = getattr(adapter, "_inkbox_producer_inputs", None)
@@ -301,6 +354,8 @@ async def dispatch(adapter, event):
             event.raw_message = None
             try:
                 receipt = await admit_producer(adapter, event)
+                if handoff is not None:
+                    handoff.admitting = None
             except Exception as error:
                 from hermes_state_runtime import RuntimeStoreError
                 from .managed_work import AdmissionRejected

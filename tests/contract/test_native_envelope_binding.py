@@ -347,3 +347,36 @@ def test_queued_media_retry_keeps_admission_time_and_checks_content(bound, tmp_p
     with pytest.raises(AdmissionConflict):
         asyncio.run(dispatch(adapter, restore(saved)))
     assert producer.await_count == 2
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_producer_checkpoint_requires_a_new_epoch_and_no_matching_admission(bound, tmp_path, monkeypatch, committed):
+    from types import SimpleNamespace
+    from hermes_state import SessionDB
+    from hermes_state_runtime import admit_session_input, begin_runtime_epoch
+    from inkbox_plugin.native_envelope import _admission_checkpoint, confirm_unadmitted
+
+    adapter, event, _, record, _ = bound
+    monkeypatch.setattr("hermes_cli.lifecycle.has_hook", lambda _: False)
+    record["event"]["metadata"]["inkbox_history"] = {"trigger_id": "trigger"}
+    record["digest"] = _digest(record["event"])
+    db = SessionDB(db_path=tmp_path / "ledger.db")
+    try:
+        epoch = begin_runtime_epoch(db, instance_id="first")
+        authority = SimpleNamespace(profile_id=str(tmp_path), db=db, epoch=epoch)
+        adapter.gateway_runner = SimpleNamespace(session_authority=authority)
+        checkpoint = _admission_checkpoint(authority, event, record)
+        assert not confirm_unadmitted(adapter, "trigger", checkpoint)
+        db.create_session("thread", "inkbox")
+        admit_session_input(db, epoch=epoch, principal_id="sender", session_id="thread",
+                            request_id=event.message_id if committed else "another", payload={})
+    finally:
+        db.close()
+
+    db = SessionDB(db_path=tmp_path / "ledger.db")
+    try:
+        authority.db = db
+        authority.epoch = begin_runtime_epoch(db, instance_id="second")
+        assert confirm_unadmitted(adapter, "trigger", checkpoint) is (not committed)
+    finally:
+        db.close()

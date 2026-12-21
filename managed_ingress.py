@@ -22,7 +22,11 @@ class ManagedIngress:
         self.gateway = gateway
         key = hashlib.sha256(f'{gateway._base_url}|{gateway._identity_id}'.encode()).hexdigest()
         root = Path(os.getenv('HERMES_HOME') or Path.home() / '.hermes') / 'inkbox'
-        self.inbox = ManagedInbox(root / 'managed' / key / 'events.sqlite3', activation)
+        options = {}
+        if hasattr(ManagedInbox, 'begin_admission'):
+            from .native_envelope import confirm_unadmitted
+            options['confirm_unadmitted'] = lambda event_id, check: confirm_unadmitted(gateway, event_id, check)
+        self.inbox = ManagedInbox(root / 'managed' / key / 'events.sqlite3', activation, **options)
         self.tasks = []
 
     def start(self):
@@ -53,6 +57,7 @@ class ManagedIngress:
             status = None
             failure = None
             retry = False
+            closing = False
             try:
                 async with asyncio.timeout(86400):
                     failure_handler = getattr(self.gateway, '_record_companion_delivery_failure', None)
@@ -80,6 +85,7 @@ class ManagedIngress:
                         if not completed and not work.uncertain:
                             rejection = work.rejection
             except asyncio.CancelledError:
+                closing = True
                 raise
             except Exception as error:  # noqa: BLE001
                 failure = error
@@ -95,6 +101,12 @@ class ManagedIngress:
                         self.gateway._dedup_rollback(key)
                     waiter.cancel()
                     await asyncio.gather(waiter, return_exceptions=True)
+                elif closing and work is not None and work.admitting is not None and not work.stopped:
+                    # The host may finish a shielded write after cancellation.
+                    # Leave the checkpoint for a newer ledger owner to verify.
+                    producer = work.admitting
+                    producer.cancel()
+                    await asyncio.gather(producer, return_exceptions=True)
                 elif completed:
                     self.inbox.finish(event_id, completed=True)
                 else:
