@@ -568,3 +568,35 @@ def test_managed_receipt_waits_for_its_queued_turn(factory, tmp_path, monkeypatc
             gate.set()
             await value.queue.close()
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("failure, attempts", [("conflict", 1), ("transient", 3)])
+def test_failed_admission_is_bounded_and_releases_following_input(factory, tmp_path, failure, attempts):
+    from inkbox_plugin.native_envelope import AdmissionConflict
+
+    async def run():
+        value = await harness(factory, tmp_path)
+        handle = value.adapter.handle_message
+        calls = []
+
+        async def fail_first(event):
+            if event.message_id == uid(1):
+                calls.append(event.message_id)
+                if failure == "conflict":
+                    raise AdmissionConflict("input changed")
+                raise TimeoutError
+            await handle(event)
+
+        value.adapter.handle_message = fail_first
+        await value.queue.accept(receipt(1, media=True))
+        await value.queue.accept(receipt(2))
+        await settle(value.queue)
+        row = json.loads(next(value.queue.root.glob("*.json")).read_text())
+        first, second = row["turns"]
+        assert first["state"] == "quarantined"
+        assert first["admission_failures"] == len(calls) == attempts
+        assert first["error_code"] == "native_dispatch_failed"
+        assert second["state"] == "done"
+        assert len(value.inputs) == 1
+        await value.queue.close()
+    asyncio.run(run())

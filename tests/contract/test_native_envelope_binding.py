@@ -300,3 +300,50 @@ def test_receipt_observer_failure_releases_without_claiming_delivery(bound, monk
         assert task.done()
         assert not getattr(original, "_inkbox_delivery_results", [])
     asyncio.run(run())
+
+
+def test_queued_media_retry_keeps_admission_time_and_checks_content(bound, tmp_path, monkeypatch):
+    import asyncio
+    import json
+    from contextlib import asynccontextmanager
+    from datetime import datetime
+    from unittest.mock import AsyncMock
+
+    from gateway.platforms import webhook_ingress
+    from inkbox_plugin.native_envelope import AdmissionConflict, dispatch
+    from inkbox_plugin.native_turns import NativeTurns
+
+    adapter, original, _, _, media = bound
+    queue = adapter._native_turns = NativeTurns(adapter, tmp_path / "queued")
+    row = {"key": "queue", "chat_id": original.source.chat_id, "turns": [
+        {"id": original.message_id, "event": queue._serialize(original)}
+    ]}
+    monkeypatch.setattr(queue, "_save", lambda row: None)
+
+    @asynccontextmanager
+    async def scope(*args):
+        yield None
+
+    producer = AsyncMock(side_effect=TimeoutError)
+    monkeypatch.setattr(webhook_ingress, "producer_scope", scope)
+    monkeypatch.setattr(webhook_ingress, "admit_producer", producer)
+
+    def restore(saved):
+        queue.rows[saved["key"]] = saved
+        turn = queue.active[saved["chat_id"]] = saved["turns"][0]
+        return queue._event_from_turn(saved, turn)
+
+    first = restore(row)
+    first.timestamp = datetime.fromisoformat("2025-01-01T12:34:56.123456+00:00")
+    with pytest.raises(TimeoutError):
+        asyncio.run(dispatch(adapter, first))
+    saved = json.loads(json.dumps(row))
+    retried = restore(saved)
+    assert retried.timestamp == first.timestamp
+    with pytest.raises(TimeoutError):
+        asyncio.run(dispatch(adapter, retried))
+    assert saved == row
+    media.write_bytes(b"changed attachment")
+    with pytest.raises(AdmissionConflict):
+        asyncio.run(dispatch(adapter, restore(saved)))
+    assert producer.await_count == 2

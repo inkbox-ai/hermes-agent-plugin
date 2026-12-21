@@ -140,6 +140,7 @@ class NativeTurns(CompanionReceiver):
                     or any(item.get("state") in {"sending", "uncertain"}
                            for item in turn.get("media_deliveries", {}).values()))
                 if (turn["state"] in {"running", "sending", "control_submitting"}
+                        or (turn["state"] == "pending" and (turn.get("native_admission") or {}).get("receipt"))
                         or (turn["state"] in {"pending", "answer_ready"} and uncertain_effect)):
                     turn["state"] = "uncertain"
                 if turn["state"] == "cancelled" and "fenced" not in turn:
@@ -180,6 +181,7 @@ class NativeTurns(CompanionReceiver):
                              raw_message={"_inkbox_native_turn": turn["id"], "_inkbox_native_key": row["key"]},
                              channel_prompt=value.get("channel_prompt"), auto_skill=value.get("auto_skill"),
                              media_urls=value.get("media_urls") or [], media_types=value.get("media_types") or [])
+        self._restore_admission_time(event, turn)
         event.allow_gateway_control = False
         return event
 
@@ -356,7 +358,7 @@ class NativeTurns(CompanionReceiver):
         task.add_done_callback(done)
 
     async def _batch(self, row, turn):
-        if (turn["event"].get("metadata") or {}).get("inkbox_history"):
+        if turn.get("native_admission") or (turn["event"].get("metadata") or {}).get("inkbox_history"):
             return
         if turn["route"]["mode"] not in {"imessage", "whatsapp"} or turn["event"].get("media_urls") or turn["route"].get("whatsapp_media_ids") or turn["route"].get("reaction"):
             return
@@ -367,7 +369,8 @@ class NativeTurns(CompanionReceiver):
             tail = row["turns"][row["turns"].index(turn) + 1:]
             for candidate in tail:
                 route, next_route = turn["route"], candidate["route"]
-                compatible = (candidate["state"] == "pending" and not candidate["event"].get("media_urls")
+                compatible = (candidate["state"] == "pending" and not candidate.get("native_admission")
+                              and not candidate["event"].get("media_urls")
                               and not next_route.get("whatsapp_media_ids") and not next_route.get("reaction")
                               and all(route.get(key) == next_route.get(key) for key in (
                                   "mode", "author", "conversation_id", "reply_to_message_id", "thread_id", "thread_root_message_id",
@@ -483,6 +486,7 @@ class NativeTurns(CompanionReceiver):
             monitor = asyncio.create_task(self._monitor(row, turn, event))
             self.monitors[turn["id"]] = monitor
             token = reply_route.set(turn["route"])
+            task = None
             try:
                 if turn["state"] != "running" or "submitting" in row.get("controls", {}).values():
                     return  # Stop may have completed during the activity await.
@@ -505,12 +509,19 @@ class NativeTurns(CompanionReceiver):
                 from .managed_work import AdmissionRejected
                 if isinstance(exc, AdmissionRejected):
                     turn.update(state="cancelled", fenced=True, error_code=exc.code, rejected_unix_ms=int(time.time() * 1000))
-                if not isinstance(exc, AdmissionRejected) and not getattr(event, "_gateway_accepted", False) and turn["state"] == "running":
-                    turn["state"] = "pending"
-                    self._save(row)
-                    await asyncio.sleep(self.retry_delay)
-                    return
-                if turn["state"] != "cancelled":
+                elif (turn["state"] == "running" and task is not None and task.done()
+                      and not getattr(event, "_gateway_accepted", False)
+                      and not (turn.get("native_admission") or {}).get("receipt")):
+                    from .native_envelope import AdmissionConflict
+                    failures = turn["admission_failures"] = turn.get("admission_failures", 0) + 1
+                    if isinstance(exc, AdmissionConflict) or failures >= 3:
+                        turn.update(state="quarantined", error_code="native_dispatch_failed")
+                    else:
+                        turn["state"] = "pending"
+                        self._save(row)
+                        await asyncio.sleep(self.retry_delay * failures)
+                        return
+                elif turn["state"] != "cancelled":
                     turn["state"] = "uncertain"
                     row["blocked"] = True
             finally:

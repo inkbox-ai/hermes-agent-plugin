@@ -12,6 +12,7 @@ import os
 import re
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -176,6 +177,13 @@ class CompanionReceiver:
         self.retry_delay = 5
         self._owner_file = None
         self._checkpoint_lock = threading.RLock()
+
+    @staticmethod
+    def _restore_admission_time(event, turn):
+        """Rebuild the original input time before comparing the full admission record."""
+        prior = turn.get("native_admission")
+        if prior is not None:
+            event.timestamp = datetime.fromisoformat(prior["event"]["timestamp"])
 
     def _acquire(self) -> None:
         try:
@@ -972,6 +980,7 @@ class CompanionReceiver:
                                     "notices": copy.deepcopy(turn.get("notices", []))}},
             raw_message={"_inkbox_companion_turn": turn["id"], "_inkbox_companion_key": row["key"]},
         )
+        self._restore_admission_time(result, turn)
         result.allow_gateway_control = is_control and conversation_control(current_control)
         if meta["channel"] == "whatsapp" and turn.get("envelope"):
             from .whatsapp import refresh_media

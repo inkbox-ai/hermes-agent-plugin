@@ -20,6 +20,10 @@ _BINDING = "inkbox_native_binding"
 _EVENT_TYPES = {"message.received", "text.received", "imessage.received", "imessage.reaction_received", "whatsapp.received"}
 
 
+class AdmissionConflict(RuntimeError):
+    """A reconstructed input differs from the persisted admission."""
+
+
 def identity_scope(adapter):
     origin = getattr(adapter, "_base_url", None) or getattr(getattr(adapter, "_inkbox", None), "_base_url", None)
     values = [origin, getattr(adapter, "_identity_handle", None), getattr(adapter, "_identity_id", None)]
@@ -275,7 +279,7 @@ async def dispatch(adapter, event):
         record = {"scope": scope, "event": record_event, "digest": _digest(record_event)}
         prior = slot[0].get(slot[1])
         if prior is not None and any(prior.get(key) != record[key] for key in record):
-            raise RuntimeError("Native admission conflicts with its original journal turn")
+            raise AdmissionConflict("Native admission conflicts with its original journal turn")
         if prior is not None:
             record = prior
         slot[0][slot[1]] = record

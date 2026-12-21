@@ -23,7 +23,7 @@ from inkbox_plugin.native_envelope import uninstall
 from inkbox_plugin.native_turns import NativeTurns
 
 
-@pytest.mark.parametrize("scenario", ["queued", "unknown", "uncertain_send", "other_uncertain_send"])
+@pytest.mark.parametrize("scenario", ["queued", "pending_with_receipt", "unknown", "uncertain_send", "other_uncertain_send"])
 def test_fresh_runtime_recovers_only_proven_queued_input(tmp_path, monkeypatch, scenario):
     async def run():
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))
@@ -111,6 +111,10 @@ def test_fresh_runtime_recovers_only_proven_queued_input(tmp_path, monkeypatch, 
             if scenario == "unknown":
                 claimed = claim_session_input(authority.db, epoch=authority.epoch, session_id=receipt["session_id"])
                 assert claimed["status"] == "started"
+            elif scenario == "pending_with_receipt":
+                # An older queue could retry a dispatch after saving its receipt.
+                turn["state"] = "pending"
+                queue._save(row)
             elif scenario == "other_uncertain_send":
                 prior = copy.deepcopy(turn)
                 prior.update(id="older-event", state="uncertain", explicit_delivery_state="uncertain")
@@ -131,13 +135,13 @@ def test_fresh_runtime_recovers_only_proven_queued_input(tmp_path, monkeypatch, 
             await recover_gateway_native_sessions(runner2)
             for _ in range(300):
                 ledger = get_session_admission(authority2.db, admission_id=admission_id)
-                if scenario == "unknown" or (scenario == "queued" and any(item[0] == "second" for item in completed)) or (scenario in {"uncertain_send", "other_uncertain_send"} and ledger["status"] == "terminal"):
+                if scenario == "unknown" or (scenario in {"queued", "pending_with_receipt"} and any(item[0] == "second" for item in completed)) or (scenario in {"uncertain_send", "other_uncertain_send"} and ledger["status"] == "terminal"):
                     break
                 await asyncio.sleep(.01)
             await asyncio.sleep(.05)
             saved_row = next(iter(queue2.rows.values()))
             saved = next(turn for turn in saved_row["turns"] if turn["id"] == "original-event")
-            if scenario == "queued":
+            if scenario in {"queued", "pending_with_receipt"}:
                 assert executed == ["original-event"]
                 assert sent == [("second", "sample-chat", "Recovered answer")]
                 assert [item for item in completed if item[0] == "second"] == [("second", "original-event", "success")]

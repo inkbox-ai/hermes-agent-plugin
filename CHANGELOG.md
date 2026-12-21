@@ -2,6 +2,7 @@
 
 ## 0.2.48 (unreleased)
 
+- Preserve the original timestamp when retrying queued messages. Set conflicting messages aside immediately and stop after three failed attempts so later messages can proceed.
 - Keep one cached copy of an unchanged WhatsApp image across repeated refreshes. Each refresh still checks access and downloads the attachment.
 - Report when scheduled WhatsApp group delivery needs a reply from the recipient before sending can resume.
 - Report which parts of the agent cannot confirm idle activity, without including message contents or identifiers.
