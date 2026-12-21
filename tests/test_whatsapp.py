@@ -2740,6 +2740,8 @@ def test_refresh_publishes_one_private_image_per_identity_media_and_content(tmp_
     import gateway.platforms.base as host
 
     monkeypatch.setattr(host, "get_image_cache_dir", lambda: tmp_path, raising=False)
+    audio = AsyncMock()
+    monkeypatch.setattr(host, "cache_audio_from_url", audio, raising=False)
     payload = b"original"
     downloads = []
 
@@ -2767,6 +2769,7 @@ def test_refresh_publishes_one_private_image_per_identity_media_and_content(tmp_
     for _ in range(4):
         assert refresh() == original
     assert len(downloads) == identity.get_whatsapp_media.call_count == 5
+    audio.assert_not_awaited()
     assert len(list(tmp_path.iterdir())) == 1
     assert refresh(uid(899)) != original
     adapter._identity_id = uid(101)
