@@ -293,7 +293,7 @@ def test_received_media_is_owned_and_refreshed_at_host_dispatch(factory, tmp_pat
 
 
 @pytest.mark.parametrize("content_type", ["image/jpeg", "audio/ogg; codecs=opus"])
-def test_media_refresh_returns_new_local_files_each_time(content_type, cached_media):
+def test_media_refresh_leaves_custom_cache_paths_untouched(content_type, cached_media):
     async def run():
         identity = NS(get_whatsapp_media=Mock(return_value={**MEDIA, "content_type": content_type}))
         adapter = NS(_reply_identity=identity)
@@ -2734,3 +2734,46 @@ def test_retained_unsupported_tool_attempt_cannot_be_replaced_with_direct_send(f
     finally:
         clear_context(session, uid(1))
         client.close()
+
+
+def test_refresh_publishes_one_private_image_per_identity_media_and_content(tmp_path, monkeypatch):
+    import gateway.platforms.base as host
+
+    monkeypatch.setattr(host, "get_image_cache_dir", lambda: tmp_path, raising=False)
+    payload = b"original"
+    downloads = []
+
+    async def cache(url, *, ext):
+        image = tmp_path / f"img_{len(downloads):012x}{ext}"
+        image.write_bytes(payload)
+        image.chmod(0o600)
+        # Reading the file can update its access time.
+        import os
+        os.utime(image, (1, image.stat().st_mtime))
+        downloads.append(image)
+        return str(image)
+
+    monkeypatch.setattr(host, "cache_image_from_url", cache, raising=False)
+    identity = NS(get_whatsapp_media=Mock(return_value=MEDIA))
+    adapter = NS(_identity_id=uid(100), _reply_identity=identity)
+
+    def refresh(media=MEDIA["id"]):
+        event = NS(text="caption")
+        asyncio.run(refresh_media(adapter, event, [media]))
+        return event.media_urls
+
+    original = refresh()
+    assert len(original) == 1
+    for _ in range(4):
+        assert refresh() == original
+    assert len(downloads) == identity.get_whatsapp_media.call_count == 5
+    assert len(list(tmp_path.iterdir())) == 1
+    assert refresh(uid(899)) != original
+    adapter._identity_id = uid(101)
+    assert refresh() != original
+    adapter._identity_id = uid(100)
+    payload = b"replacement"
+    assert refresh() != original
+    identity.get_whatsapp_media.side_effect = RuntimeError("unavailable")
+    assert refresh() == []
+    assert len(list(tmp_path.iterdir())) == 4

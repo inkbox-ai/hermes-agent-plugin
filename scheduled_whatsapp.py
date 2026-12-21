@@ -84,5 +84,10 @@ async def send(adapter, chat, content, metadata):
                 or field(result, "status") not in {"queued", "sending", "sent", "delivered"}):
             return rejected("Scheduled WhatsApp send unconfirmed")
         return SendResult(success=True, message_id=str(field(result, "id")))
-    except Exception:
+    except Exception as exc:
+        from .whatsapp import public_quota_error
+        if public_quota_error(exc).get("error") == "whatsapp_unanswered_message_limit":
+            return SendResult(success=False, error="WhatsApp delivery requires a recipient reply",
+                              raw_response={"inkbox_no_retry": True, "inkbox_rejected": True,
+                                            "error": "whatsapp_unanswered_message_limit", "retry_condition": "recipient_reply"})
         return rejected("Scheduled WhatsApp send unconfirmed")

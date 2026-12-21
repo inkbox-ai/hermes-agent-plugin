@@ -98,3 +98,15 @@ def test_current_access_checked_on_every_attempt(gateway, router):
     adapter._message_handler.__self__._is_user_authorized = lambda source: False
     assert not asyncio.run(adapter.send(CHAT, "result", metadata=router())).success
     post.assert_not_called()
+
+
+def test_recipient_reply_is_a_definite_rejection(gateway, router):
+    from inkbox.exceptions import InkboxAPIError
+
+    adapter, post = gateway()
+    post.side_effect = InkboxAPIError(429, {"error": "whatsapp_unanswered_message_limit", "private": "sensitive"})
+    result = asyncio.run(adapter.send(CHAT, "result", metadata=router()))
+    assert not result.success and adapter._send_retry_is_final(result)
+    assert result.raw_response["retry_condition"] == "recipient_reply"
+    assert result.raw_response["inkbox_rejected"] is True
+    assert "sensitive" not in str(result)

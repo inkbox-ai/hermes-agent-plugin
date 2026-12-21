@@ -2,6 +2,8 @@
 
 ## 0.2.48 (unreleased)
 
+- Keep one cached copy of an unchanged WhatsApp image across repeated refreshes. Each refresh still checks access and downloads the attachment.
+- Report when scheduled WhatsApp group delivery needs a reply from the recipient before sending can resume.
 - Report which parts of the agent cannot confirm idle activity, without including message contents or identifiers.
 - Handle signed hosted conversation history and supply temporary references only to the current Hermes model request.
 - Keep earlier messages separate from the live request. Isolated runs restore authorized messages through Hermes session storage and expose only the available tools for the turn.
