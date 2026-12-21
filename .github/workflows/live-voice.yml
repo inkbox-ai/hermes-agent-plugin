@@ -58,6 +58,9 @@ jobs:
       max-parallel: 1          # legs share the AUT identity → one at a time
       matrix:
         scenario: ${{ fromJSON(inputs.include_inbound && '["inbound_inkbox","outbound_hosted","outbound_realtime","outbound_realtime_contact"]' || '["outbound_hosted","outbound_realtime","outbound_realtime_contact"]') }}
+        # Hosted calls depend on the live Voice AI and post-call action service.
+        # Keep this diagnostic on scheduled and manually launched runs.
+        exclude: ${{ fromJSON(github.event_name == 'pull_request' && '[{"scenario":"outbound_hosted"}]' || '[]') }}
 
     steps:
       - uses: actions/checkout@v7
