@@ -79,6 +79,37 @@ class NativeTurns(CompanionReceiver):
         self.monitors: dict[str, asyncio.Task] = {}
         self.delivery_status: dict[str, dict] = {}
         self.unconfirmed_controls: dict[str, tuple[str, str]] = {}
+        self._managed_turns = {}
+
+    def _save(self, row):
+        super()._save(row)
+        if not self._managed_turns:
+            return
+        for turn in row["turns"]:
+            if turn.get("state") in {"done", "cancelled", "uncertain", "quarantined"} or row.get("blocked"):
+                finished = self._managed_turns.pop((row["key"], turn["id"]), None)
+                if finished is not None and not finished.done():
+                    finished.set_result(turn["state"] == "done")
+
+    def _track_managed_turn(self, row, turn):
+        """Keep refresh available until this exact queued input has settled."""
+        from . import managed_work
+
+        key = (row["key"], turn["id"])
+        finished = self._managed_turns[key] = asyncio.get_running_loop().create_future()
+
+        async def wait():
+            try:
+                if not await finished:
+                    if turn.get("error_code") == "native_dispatch_failed":
+                        raise managed_work.DeliveryFailed("native_dispatch_failed")
+                    raise RuntimeError("Queued conversation turn did not complete")
+            finally:
+                self._managed_turns.pop(key, None)
+
+        task = managed_work.spawn(wait())
+        self.dispatches.add(task)
+        task.add_done_callback(self.dispatches.discard)
 
     async def start(self):
         from .host_fencing import observe_native_workers
@@ -109,6 +140,7 @@ class NativeTurns(CompanionReceiver):
                     or any(item.get("state") in {"sending", "uncertain"}
                            for item in turn.get("media_deliveries", {}).values()))
                 if (turn["state"] in {"running", "sending", "control_submitting"}
+                        or (turn["state"] == "pending" and (turn.get("native_admission") or {}).get("receipt"))
                         or (turn["state"] in {"pending", "answer_ready"} and uncertain_effect)):
                     turn["state"] = "uncertain"
                 if turn["state"] == "cancelled" and "fenced" not in turn:
@@ -149,6 +181,7 @@ class NativeTurns(CompanionReceiver):
                              raw_message={"_inkbox_native_turn": turn["id"], "_inkbox_native_key": row["key"]},
                              channel_prompt=value.get("channel_prompt"), auto_skill=value.get("auto_skill"),
                              media_urls=value.get("media_urls") or [], media_types=value.get("media_types") or [])
+        self._restore_admission_time(event, turn)
         event.allow_gateway_control = False
         return event
 
@@ -162,7 +195,10 @@ class NativeTurns(CompanionReceiver):
                 "media_urls": getattr(event, "media_urls", None), "media_types": getattr(event, "media_types", None)}
 
     async def accept(self, event):
+        from .hosted_conversation import attach, has_history, scope_thread
         self._require_owner()
+        attach(self.adapter, event)
+        scope_thread(event)
         route = event.metadata["inkbox_reply_route"]
         if _unsupported_whatsapp_turn({"route": route, "event": self._serialize(event)}):
             return
@@ -254,6 +290,8 @@ class NativeTurns(CompanionReceiver):
                 row["turns"].remove(turn)
                 self._discard_empty_row(row)
             raise
+        if has_history(event):
+            self._track_managed_turn(row, turn)
         self.changed.setdefault(key, asyncio.Event()).set()
         if row.get("blocked") and row["chat_id"] not in self.active:
             await self._recover_fenced_native(row)
@@ -320,6 +358,8 @@ class NativeTurns(CompanionReceiver):
         task.add_done_callback(done)
 
     async def _batch(self, row, turn):
+        if turn.get("native_admission") or (turn["event"].get("metadata") or {}).get("inkbox_history"):
+            return
         if turn["route"]["mode"] not in {"imessage", "whatsapp"} or turn["event"].get("media_urls") or turn["route"].get("whatsapp_media_ids") or turn["route"].get("reaction"):
             return
         signal = self.changed.setdefault(row["key"], asyncio.Event())
@@ -329,12 +369,14 @@ class NativeTurns(CompanionReceiver):
             tail = row["turns"][row["turns"].index(turn) + 1:]
             for candidate in tail:
                 route, next_route = turn["route"], candidate["route"]
-                compatible = (candidate["state"] == "pending" and not candidate["event"].get("media_urls")
+                compatible = (candidate["state"] == "pending" and not candidate.get("native_admission")
+                              and not candidate["event"].get("media_urls")
                               and not next_route.get("whatsapp_media_ids") and not next_route.get("reaction")
                               and all(route.get(key) == next_route.get(key) for key in (
                                   "mode", "author", "conversation_id", "reply_to_message_id", "thread_id", "thread_root_message_id",
                               )))
-                if (not compatible or candidate["first_at"] - turn["first_at"] >= self.max_burst_seconds
+                if (not compatible or (candidate["event"].get("metadata") or {}).get("inkbox_history")
+                        or candidate["first_at"] - turn["first_at"] >= self.max_burst_seconds
                         or len(turn["source_ids"]) + len(candidate["source_ids"]) > self.max_burst_sources
                         or len(turn["event"]["text"]) + len(candidate["event"]["text"]) + 1 > self.max_burst_characters):
                     return
@@ -392,6 +434,13 @@ class NativeTurns(CompanionReceiver):
                 if turn["state"] != "done":
                     return
                 continue
+            # Re-read the durable deadline on restart, before preparing any
+            # context or taking an active turn slot.
+            retry_at = turn.get("admission_retry_at", 0)
+            if retry_at > time.time():
+                await asyncio.sleep(min(60, retry_at - time.time()))
+                return
+            turn.pop("admission_retry_at", None)
             await self._batch(row, turn)
             if turn["state"] != "pending":
                 continue
@@ -411,6 +460,26 @@ class NativeTurns(CompanionReceiver):
                 continue
             if row.get("blocked") or "submitting" in row.get("controls", {}).values():
                 return
+            from .hosted_conversation import ContextUnavailable, refresh_pending
+            if not turn.get("native_admission"):
+                try:
+                    moved = await refresh_pending(self.adapter, event)
+                except ContextUnavailable:
+                    if turn["state"] == "pending":
+                        turn.update(state="cancelled", fenced=True, error_code="native_dispatch_failed",
+                                    rejected_unix_ms=int(time.time() * 1000))
+                        self._save(row)
+                        self._release_context(row, turn)
+                    continue
+                if moved and turn["state"] == "pending":
+                    turn["event"]["source"]["thread_id"] = event.source.thread_id
+                    turn["event"]["metadata"] = copy.deepcopy(event.metadata)
+                    self._save(row)
+                    await self._wait_for_idle(event)
+                if turn["state"] != "pending" or self.closed:
+                    continue
+                if row.get("blocked") or "submitting" in row.get("controls", {}).values() or self.active.get(row["chat_id"]):
+                    return
             self._require_owner()
             turn["state"] = "running"
             self._save(row)
@@ -424,6 +493,7 @@ class NativeTurns(CompanionReceiver):
             monitor = asyncio.create_task(self._monitor(row, turn, event))
             self.monitors[turn["id"]] = monitor
             token = reply_route.set(turn["route"])
+            task = None
             try:
                 if turn["state"] != "running" or "submitting" in row.get("controls", {}).values():
                     return  # Stop may have completed during the activity await.
@@ -446,12 +516,26 @@ class NativeTurns(CompanionReceiver):
                 from .managed_work import AdmissionRejected
                 if isinstance(exc, AdmissionRejected):
                     turn.update(state="cancelled", fenced=True, error_code=exc.code, rejected_unix_ms=int(time.time() * 1000))
-                if not isinstance(exc, AdmissionRejected) and not getattr(event, "_gateway_accepted", False) and turn["state"] == "running":
-                    turn["state"] = "pending"
-                    self._save(row)
-                    await asyncio.sleep(self.retry_delay)
-                    return
-                if turn["state"] != "cancelled":
+                elif (turn["state"] == "running" and task is not None and task.done()
+                      and not getattr(event, "_gateway_accepted", False)
+                      and not (turn.get("native_admission") or {}).get("receipt")):
+                    from .native_envelope import AdmissionConflict
+                    failures = turn["admission_failures"] = turn.get("admission_failures", 0) + 1
+                    if isinstance(exc, AdmissionConflict) or failures >= 6:
+                        turn.update(state="quarantined", error_code="native_dispatch_failed")
+                        logger.error(
+                            "Native admission stopped after %d attempt(s) (%s). "
+                            "Check the Hermes gateway profile and inspect quarantined input in Inkbox doctor.",
+                            failures, type(exc).__name__,
+                        )
+                    else:
+                        # 5, 10, 20, 40 and 60 seconds by default. A parked
+                        # profile can need 30 seconds to become available.
+                        delay = min(60, self.retry_delay * 2 ** (failures - 1))
+                        turn.update(state="pending", admission_retry_at=time.time() + delay)
+                        self._save(row)
+                        return
+                elif turn["state"] != "cancelled":
                     turn["state"] = "uncertain"
                     row["blocked"] = True
             finally:
@@ -590,7 +674,11 @@ class NativeTurns(CompanionReceiver):
             if proof is not None:
                 turn["worker_completion"] = proof
             success = str(getattr(outcome, "value", outcome)).lower() == "success"
-            if (turn.get("preflight_failure") and turn.get("answer") is not None
+            if getattr(event, "_inkbox_context_unavailable", False):
+                # No model submission occurred. Do not block the next authorized turn.
+                turn.update(state="cancelled", fenced=True, error_code="native_dispatch_failed",
+                            rejected_unix_ms=int(time.time() * 1000))
+            elif (turn.get("preflight_failure") and turn.get("answer") is not None
                     and turn["state"] not in {"cancelled", "quarantined", "uncertain", "sending"}):
                 # The model finished, but a read-only preflight did not admit a
                 # send. Preserve that answer; never turn it into unknown delivery.

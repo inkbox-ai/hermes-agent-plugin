@@ -6,7 +6,9 @@ import asyncio
 import hashlib
 import json
 import mimetypes
+import os
 import re
+import stat
 import uuid
 import weakref
 from pathlib import Path
@@ -370,6 +372,38 @@ async def receive_reaction(adapter, envelope):
     return web.Response(status=202, text="Reaction context retained")
 
 
+def _publish_image(path, identity_id, media_id):
+    """Coalesce repeated fresh downloads of the same authorized attachment.
+
+    Only rename Hermes-generated private files. An atomic replacement keeps
+    a concurrent reader valid and refreshes the native cleanup timestamp.
+    Never use a previous file to satisfy a failed lookup or download.
+    """
+    image = Path(path)
+    if not identity_id or not hasattr(os, "O_NOFOLLOW") or not re.fullmatch(r"img_[a-f0-9]{12}\.[a-zA-Z0-9]+", image.name):
+        return path
+    from gateway.platforms.base import get_image_cache_dir
+    if image.parent != Path(get_image_cache_dir()):
+        return path
+    scope = json.dumps([str(identity_id), str(media_id)], separators=(",", ":")).encode()
+    digest = hashlib.sha256(scope)
+    with os.fdopen(os.open(image, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as source:
+        info = os.fstat(source.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1
+                or info.st_mode & 0o077 or not 0 < info.st_size <= MAX_MEDIA_BYTES):
+            return path
+        for chunk in iter(lambda: source.read(65536), b""):
+            digest.update(chunk)
+        current = image.lstat()
+        if (not os.path.samestat(current, info) or current.st_mtime_ns != info.st_mtime_ns
+                or current.st_ctime_ns != info.st_ctime_ns or current.st_size != info.st_size
+                or source.tell() != info.st_size):
+            raise ValueError("Media cache changed during refresh")
+        target = image.with_name(f"img_wa_{digest.hexdigest()}{image.suffix}")
+        image.replace(target)
+        return str(target)
+
+
 async def refresh_media(adapter, event, identifiers):
     """Refresh owned attachments into the host's local media cache, including recovery."""
     event.media_urls, event.media_types = [], []
@@ -391,6 +425,10 @@ async def refresh_media(adapter, event, identifiers):
                 local_path = await cache(str(field(media, "url")), ext=extension)
                 if not local_path or not Path(local_path).is_file():
                     raise ValueError("WhatsApp attachment could not be cached")
+                if content_type.startswith("image/"):
+                    local_path = await asyncio.to_thread(
+                        _publish_image, local_path, getattr(adapter, "_identity_id", None), media_id,
+                    )
                 event.media_urls.append(local_path)
                 event.media_types.append(content_type)
                 continue

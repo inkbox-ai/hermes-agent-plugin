@@ -152,6 +152,8 @@ def _local_queue_counts(cfg, identity_id):
                     if state not in {"pending", "ready", "running", "submitting", "submitted", "answer_ready", "sending", "completed", "done", "uncertain", "cancelled", "quarantined", "context_only", "control_submitting"}:
                         state = "unknown"
                     counts["states"][state] = counts["states"].get(state, 0) + 1
+                    if state == "quarantined" and turn.get("error_code") == "native_dispatch_failed":
+                        counts["actionRequired"] = "Native input was not accepted. Check gateway availability and review affected messages."
                     counts["turns"] += 1
             except (OSError, ValueError, TypeError, KeyError):
                 counts["unreadable"] += 1

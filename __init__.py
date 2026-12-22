@@ -228,13 +228,18 @@ def register(ctx) -> None:
             description="Concise progress updates for active inbound A2A tasks",
             defaults={"provider": "auto", "timeout": 10},
         )
+    middleware = getattr(ctx, "register_middleware", None)
+
+    def make_adapter(cfg):
+        adapter = InkboxAdapter(cfg, progress_llm=progress_llm)
+        if callable(middleware):
+            adapter._conversation_middleware = True
+        return adapter
+
     ctx.register_platform(
         name="inkbox",
         label="Inkbox",
-        adapter_factory=lambda cfg: InkboxAdapter(
-            cfg,
-            progress_llm=progress_llm,
-        ),
+        adapter_factory=make_adapter,
         check_fn=check_inkbox_requirements,
         validate_config=_validate_config,
         is_connected=_is_connected,
@@ -269,7 +274,12 @@ def register(ctx) -> None:
         register_tools(NativeMcpHelpers(ctx))
     else:
         register_tools(ctx)
+    from .hosted_conversation import begin_model_turn, inject_context
+    if callable(middleware):
+        middleware("llm_execution", inject_context)
+
     def _activate_trusted_turn_contexts(session_id="", **_kwargs):
+        begin_model_turn(str(session_id), **_kwargs)
         activate_next_a2a_turn_context(str(session_id))
         activate_next_hosted_turn_context(str(session_id))
 

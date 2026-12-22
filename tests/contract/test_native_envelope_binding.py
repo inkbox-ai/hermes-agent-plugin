@@ -300,3 +300,83 @@ def test_receipt_observer_failure_releases_without_claiming_delivery(bound, monk
         assert task.done()
         assert not getattr(original, "_inkbox_delivery_results", [])
     asyncio.run(run())
+
+
+def test_queued_media_retry_keeps_admission_time_and_checks_content(bound, tmp_path, monkeypatch):
+    import asyncio
+    import json
+    from contextlib import asynccontextmanager
+    from datetime import datetime
+    from unittest.mock import AsyncMock
+
+    from gateway.platforms import webhook_ingress
+    from inkbox_plugin.native_envelope import AdmissionConflict, dispatch
+    from inkbox_plugin.native_turns import NativeTurns
+
+    adapter, original, _, _, media = bound
+    queue = adapter._native_turns = NativeTurns(adapter, tmp_path / "queued")
+    row = {"key": "queue", "chat_id": original.source.chat_id, "turns": [
+        {"id": original.message_id, "event": queue._serialize(original)}
+    ]}
+    monkeypatch.setattr(queue, "_save", lambda row: None)
+
+    @asynccontextmanager
+    async def scope(*args):
+        yield None
+
+    producer = AsyncMock(side_effect=TimeoutError)
+    monkeypatch.setattr(webhook_ingress, "producer_scope", scope)
+    monkeypatch.setattr(webhook_ingress, "admit_producer", producer)
+
+    def restore(saved):
+        queue.rows[saved["key"]] = saved
+        turn = queue.active[saved["chat_id"]] = saved["turns"][0]
+        return queue._event_from_turn(saved, turn)
+
+    first = restore(row)
+    first.timestamp = datetime.fromisoformat("2025-01-01T12:34:56.123456+00:00")
+    with pytest.raises(TimeoutError):
+        asyncio.run(dispatch(adapter, first))
+    saved = json.loads(json.dumps(row))
+    retried = restore(saved)
+    assert retried.timestamp == first.timestamp
+    with pytest.raises(TimeoutError):
+        asyncio.run(dispatch(adapter, retried))
+    assert saved == row
+    media.write_bytes(b"changed attachment")
+    with pytest.raises(AdmissionConflict):
+        asyncio.run(dispatch(adapter, restore(saved)))
+    assert producer.await_count == 2
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_producer_checkpoint_requires_a_new_epoch_and_no_matching_admission(bound, tmp_path, monkeypatch, committed):
+    from types import SimpleNamespace
+    from hermes_state import SessionDB
+    from hermes_state_runtime import admit_session_input, begin_runtime_epoch
+    from inkbox_plugin.native_envelope import _admission_checkpoint, confirm_unadmitted
+
+    adapter, event, _, record, _ = bound
+    monkeypatch.setattr("hermes_cli.lifecycle.has_hook", lambda _: False)
+    record["event"]["metadata"]["inkbox_history"] = {"trigger_id": "trigger"}
+    record["digest"] = _digest(record["event"])
+    db = SessionDB(db_path=tmp_path / "ledger.db")
+    try:
+        epoch = begin_runtime_epoch(db, instance_id="first")
+        authority = SimpleNamespace(profile_id=str(tmp_path), db=db, epoch=epoch)
+        adapter.gateway_runner = SimpleNamespace(session_authority=authority)
+        checkpoint = _admission_checkpoint(authority, event, record)
+        assert not confirm_unadmitted(adapter, "trigger", checkpoint)
+        db.create_session("thread", "inkbox")
+        admit_session_input(db, epoch=epoch, principal_id="sender", session_id="thread",
+                            request_id=event.message_id if committed else "another", payload={})
+    finally:
+        db.close()
+
+    db = SessionDB(db_path=tmp_path / "ledger.db")
+    try:
+        authority.db = db
+        authority.epoch = begin_runtime_epoch(db, instance_id="second")
+        assert confirm_unadmitted(adapter, "trigger", checkpoint) is (not committed)
+    finally:
+        db.close()

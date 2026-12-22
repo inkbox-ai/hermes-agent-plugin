@@ -12,9 +12,31 @@ def test_idle_daemon_and_future_jobs_are_not_active():
 def test_conversation_quarantine_does_not_disable_transport():
     receiver = SimpleNamespace(tasks={}, outbound=set(), rows={"contact": {"turns": [{"state": "uncertain"}]}})
     adapter = SimpleNamespace(is_connected=True, _native_turns=receiver)
-    assert status(adapter) == {"ready": True, "active": 0, "unknown": True, "unsettled": 0, "review_required": 0}
+    assert status(adapter) == {"ready": True, "active": 0, "unknown": True, "unsettled": 0, "review_required": 0,
+                               "unknown_reasons": ["native_turn"]}
     adapter._managed_draining = True
     assert not status(adapter)["ready"]
+
+
+def test_unknown_reasons_are_independent_and_clear_on_recovery():
+    from inkbox_plugin.adapter import InkboxAdapter
+
+    inbox = SimpleNamespace(summary=lambda: dict(pending=0, active=0, unsettled=0, review_required=0),
+                            latest_failure=lambda: None, last_completed_unix_ms=lambda: 0)
+    receiver = SimpleNamespace(inbox=inbox, tasks=[SimpleNamespace(done=lambda: True)])
+    turn = {"state": "submitting", "text": "private text"}
+    companion = SimpleNamespace(tasks={}, outbound=set(), rows={"private id": turn})
+    chat = SimpleNamespace(activity=lambda: {"active": 0, "unknown": True}, last_completed_unix_ms=lambda: 0)
+    adapter = SimpleNamespace(is_connected=True, _managed_receiver=receiver, _companion=companion,
+                              _managed_chat=SimpleNamespace(journal=chat))
+    result = InkboxAdapter.managed_status(adapter)
+    assert result["unknown"] and result["unknown_reasons"] == ["inbox_loop_stopped", "companion_turn", "chat_children"]
+    receiver.tasks.clear()
+    turn["fenced"] = True
+    assert InkboxAdapter.managed_status(adapter)["unknown_reasons"] == ["chat_children"]
+    chat.activity = lambda: {"active": 0, "unknown": False}
+    result = InkboxAdapter.managed_status(adapter)
+    assert not result["unknown"] and "unknown_reasons" not in result
 
 
 def test_ingress_and_delivery_remain_active_until_finished():

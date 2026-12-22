@@ -14,9 +14,14 @@ from pathlib import Path
 from weakref import ref, WeakSet, WeakValueDictionary
 
 from .conversation import reply_route
+from .hosted_conversation import has_history, model_turn
 
 _BINDING = "inkbox_native_binding"
 _EVENT_TYPES = {"message.received", "text.received", "imessage.received", "imessage.reaction_received", "whatsapp.received"}
+
+
+class AdmissionConflict(RuntimeError):
+    """A reconstructed input differs from the persisted admission."""
 
 
 def identity_scope(adapter):
@@ -240,6 +245,54 @@ async def remember_plain_voice(adapter, event):
         event._inkbox_plain_voice = True
 
 
+_LEDGER_POSITION = "COALESCE((SELECT seq FROM sqlite_sequence WHERE name='session_admissions'), 0)"
+
+
+def _admission_checkpoint(authority, event, record):
+    """Record the last committed sequence before entering the host producer."""
+    from hermes_cli.lifecycle import has_hook
+
+    # A consumer hook can handle or rewrite an input outside the native ledger.
+    if (not event.message_id or getattr(event, "edit_revision", None)
+            or has_hook("pre_gateway_dispatch") or has_hook("post_gateway_admission")):
+        return None
+    position = authority.db._read_one("SELECT " + _LEDGER_POSITION)[0]
+    return {"profile": authority.profile_id, "epoch": authority.epoch, "position": position,
+            "chat": str(event.source.chat_id), "request": str(event.message_id),
+            "digest": record["digest"], "scope": record["scope"]}
+
+
+def confirm_unadmitted(adapter, event_id, check):
+    """Recover only if a newer owner can account for every intervening write."""
+    from gateway.session_authorities import authority_for_profile_id
+
+    owner = getattr(adapter, "gateway_runner", None) or getattr(adapter._message_handler, "__self__", None)
+    authority = authority_for_profile_id(owner, check["profile"])
+    if (authority is None or authority.profile_id != check["profile"] or authority.epoch <= check["epoch"]
+            or check["scope"] != identity_scope(adapter)):
+        return False
+    # A deleted or retired admission leaves a gap in the AUTOINCREMENT
+    # sequence. Absence of the request alone would not prove non-admission.
+    position, count, matching, epoch = authority.db._read_one(
+        "SELECT " + _LEDGER_POSITION + ", COUNT(*), EXISTS(SELECT 1 FROM session_admissions WHERE request_id=?), "
+        "(SELECT epoch FROM runtime_epoch WHERE singleton=1) FROM session_admissions WHERE seq>?",
+        (check["request"], check["position"]))
+    if epoch != authority.epoch or matching or position - check["position"] != count:
+        return False
+    journal = adapter._conversation_state()
+    records = journal.row(check["chat"]).get("native_admissions", {})
+    prior = records.get(check["request"])
+    if prior is not None:
+        if (prior.get("receipt") or prior.get("rejection") or prior.get("scope") != check["scope"]
+                or prior.get("digest") != check["digest"]
+                or prior["event"]["metadata"]["inkbox_history"]["trigger_id"] != event_id):
+            return False
+        # A fresh authorization may select a new thread or timestamp.
+        del records[check["request"]]
+        journal.save(check["chat"])
+    return True
+
+
 async def dispatch(adapter, event):
     from gateway.platforms.webhook_ingress import admit_producer, producer_scope
     _prepare_media(event)
@@ -250,7 +303,7 @@ async def dispatch(adapter, event):
         if scope is None:
             raise RuntimeError("Native admission requires a connected identity")
         metadata = event.metadata or {}
-        if set(metadata) - {"inkbox_prepared", "inkbox_reply_route", "inkbox_event_type", "inkbox_buffer_context", "companion"}:
+        if set(metadata) - {"inkbox_prepared", "inkbox_reply_route", "inkbox_event_type", "inkbox_buffer_context", "companion", "inkbox_history"}:
             raise RuntimeError("Native admission contains unsupported adapter context")
         slot = _slot(adapter, event, create=True)
         if slot is None:
@@ -274,14 +327,24 @@ async def dispatch(adapter, event):
         record = {"scope": scope, "event": record_event, "digest": _digest(record_event)}
         prior = slot[0].get(slot[1])
         if prior is not None and any(prior.get(key) != record[key] for key in record):
-            raise RuntimeError("Native admission conflicts with its original journal turn")
+            raise AdmissionConflict("Native admission conflicts with its original journal turn")
         if prior is not None:
             record = prior
+        from .managed_work import begin_admission
+        if prior is None and slot[3]["kind"] == "ordinary" and has_history(event):
+            handoff = begin_admission(lambda: _admission_checkpoint(authority, event, record))
+        else:
+            handoff = begin_admission()
         slot[0][slot[1]] = record
         slot[2]()
         inputs = getattr(adapter, "_inkbox_producer_inputs", None)
         if inputs is None:
             inputs = adapter._inkbox_producer_inputs = WeakValueDictionary()
+        # Keep the managed receipt open while a queued input still needs to
+        # refresh its conversation. Native admission alone is not completion.
+        finished = None
+        if slot[3]["kind"] == "ordinary" and has_history(event):
+            finished = event._inkbox_conversation_finished = asyncio.get_running_loop().create_future()
         inputs[record["digest"]] = event
         original_metadata, original_raw = event.metadata, event.raw_message
         try:
@@ -291,6 +354,8 @@ async def dispatch(adapter, event):
             event.raw_message = None
             try:
                 receipt = await admit_producer(adapter, event)
+                if handoff is not None:
+                    handoff.admitting = None
             except Exception as error:
                 from hermes_state_runtime import RuntimeStoreError
                 from .managed_work import AdmissionRejected
@@ -310,6 +375,14 @@ async def dispatch(adapter, event):
             _watch_receipt(adapter, authority, receipt.admission_id, event)
         finally:
             event.metadata, event.raw_message = original_metadata, original_raw
+    if finished is not None:
+        event._gateway_accepted = True
+        if not await finished:
+            actual = getattr(event, "_inkbox_execution_event", event)
+            if getattr(actual, "_inkbox_context_unavailable", False):
+                from .managed_work import DeliveryFailed
+                raise DeliveryFailed("native_dispatch_failed")
+            raise RuntimeError("Conversation turn did not complete")
 
 
 def _ledger_row(authority, event, record):
@@ -361,6 +434,7 @@ def bind_execution(adapter, event):
     original = getattr(adapter, "_inkbox_producer_inputs", {}).get(record["digest"])
     if original is not None:
         original._inkbox_execution_event = event
+        event._inkbox_conversation_finished = getattr(original, "_inkbox_conversation_finished", None)
     event._inkbox_recovered_delivery = True  # never steal an unrelated Base session guard
     if binding["kind"] == "hosted":
         event.raw_message = deepcopy(record["event"]["metadata"]["inkbox_hosted_context"])
@@ -514,7 +588,14 @@ async def complete(adapter, event, outcome):
         observer.cancel()
     if (event.metadata or {}).get("inkbox_interrupted"):
         outcome = "cancelled"
-    await adapter.on_processing_complete(event, outcome)
+    finished = getattr(event, "_inkbox_conversation_finished", None)
+    completed = False
+    try:
+        await adapter.on_processing_complete(event, outcome)
+        completed = str(getattr(outcome, "value", outcome)).lower() == "success"
+    finally:
+        if finished is not None and not finished.done():
+            finished.set_result(completed and not getattr(event, "_inkbox_context_unavailable", False))
     if getattr(event, "_inkbox_recovered_companion", False):
         receiver = adapter._companion
         receiver.active.pop(str(event.source.chat_id), None)
@@ -575,7 +656,8 @@ def install(adapter, owner):
             raise RuntimeError("Native execution ownership changed")
         token = reply_route.set(route_for(current, event))
         try:
-            response = await existing(event, *args, **kwargs)
+            async with model_turn(current, event):
+                response = await existing(event, *args, **kwargs)
             event._inkbox_response_empty = not current._unwrap_ephemeral(response)[0]
             companion = getattr(current, "_companion", None)
             if companion:

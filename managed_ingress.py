@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 
 from .managed_inbox import ManagedInbox
+from .hosted_conversation import delivery
 from .managed_work import DeliveryWork, describe, scope
 
 logger = logging.getLogger(__name__)
@@ -21,7 +22,11 @@ class ManagedIngress:
         self.gateway = gateway
         key = hashlib.sha256(f'{gateway._base_url}|{gateway._identity_id}'.encode()).hexdigest()
         root = Path(os.getenv('HERMES_HOME') or Path.home() / '.hermes') / 'inkbox'
-        self.inbox = ManagedInbox(root / 'managed' / key / 'events.sqlite3', activation)
+        options = {}
+        if hasattr(ManagedInbox, 'begin_admission'):
+            from .native_envelope import confirm_unadmitted
+            options['confirm_unadmitted'] = lambda event_id, check: confirm_unadmitted(gateway, event_id, check)
+        self.inbox = ManagedInbox(root / 'managed' / key / 'events.sqlite3', activation, **options)
         self.tasks = []
 
     def start(self):
@@ -42,12 +47,17 @@ class ManagedIngress:
                 await asyncio.sleep(0.25)
                 continue
             event_id, payload = claimed
+            meta = payload.get("hosted_delivery") or {}
+            if "conversation" in meta:
+                # Discard any snapshot journaled by an earlier version.
+                meta["conversation"]["history"] = []
             completed = False
             rejection = None
             work = None
             status = None
             failure = None
             retry = False
+            closing = False
             try:
                 async with asyncio.timeout(86400):
                     failure_handler = getattr(self.gateway, '_record_companion_delivery_failure', None)
@@ -56,12 +66,14 @@ class ManagedIngress:
                         status = recorded.status
                         completed = 200 <= status < 300
                     elif payload.get('companion') is not None:
-                        await self.gateway._companion.accept(payload)
+                        # Companion owns its snapshot boundary and reply coordinates.
+                        with delivery(self.gateway, payload) as live:
+                            await self.gateway._companion.accept(live)
                         completed = True
                     else:
-                        work = DeliveryWork()
-                        with scope((work,)):
-                            response = await self.gateway._route_inkbox_event(payload['event_type'], payload)
+                        work = DeliveryWork(self.inbox, event_id)
+                        with scope((work,)), delivery(self.gateway, payload) as live:
+                            response = await self.gateway._route_inkbox_event(live['event_type'], live)
                         work.seal()
                         status = response.status
                         if 200 <= status < 300:
@@ -73,13 +85,29 @@ class ManagedIngress:
                         if not completed and not work.uncertain:
                             rejection = work.rejection
             except asyncio.CancelledError:
+                closing = True
                 raise
             except Exception as error:  # noqa: BLE001
                 failure = error
                 completed = False
                 retry = work is not None and not work.parts and not work.admitted and work.rejection is None
             finally:
-                if completed:
+                if work is not None and work.preparing is not None:
+                    # Invalidate the waiter before yielding. Even if cancellation
+                    # is suppressed, its token can no longer admit a turn.
+                    waiter = work.preparing
+                    self.inbox.defer(event_id, delay_seconds=0)
+                    for key in work.keys:
+                        self.gateway._dedup_rollback(key)
+                    waiter.cancel()
+                    await asyncio.gather(waiter, return_exceptions=True)
+                elif closing and work is not None and work.admitting is not None and not work.stopped:
+                    # The host may finish a shielded write after cancellation.
+                    # Leave the checkpoint for a newer ledger owner to verify.
+                    producer = work.admitting
+                    producer.cancel()
+                    await asyncio.gather(producer, return_exceptions=True)
+                elif completed:
                     self.inbox.finish(event_id, completed=True)
                 else:
                     self.settle(event_id, work, status, failure, rejection, retry)
