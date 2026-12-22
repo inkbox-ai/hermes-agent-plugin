@@ -570,8 +570,8 @@ def test_managed_receipt_waits_for_its_queued_turn(factory, tmp_path, monkeypatc
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("failure, attempts", [("conflict", 1), ("transient", 3)])
-def test_failed_admission_is_bounded_and_releases_following_input(factory, tmp_path, failure, attempts):
+@pytest.mark.parametrize("failure, attempts", [("conflict", 1), ("transient", 6)])
+def test_failed_admission_is_bounded_and_releases_following_input(factory, tmp_path, failure, attempts, caplog):
     from inkbox_plugin.native_envelope import AdmissionConflict
 
     async def run():
@@ -595,8 +595,57 @@ def test_failed_admission_is_bounded_and_releases_following_input(factory, tmp_p
         first, second = row["turns"]
         assert first["state"] == "quarantined"
         assert first["admission_failures"] == len(calls) == attempts
+        assert "Native admission stopped" in caplog.text
         assert first["error_code"] == "native_dispatch_failed"
         assert second["state"] == "done"
         assert len(value.inputs) == 1
+        await value.queue.close()
+    asyncio.run(run())
+
+
+def test_parked_profile_retry_deadline_survives_restart(factory, tmp_path):
+    async def run():
+        value = await harness(factory, tmp_path)
+        value.queue.retry_delay = .4
+        parked = asyncio.Event()
+
+        async def refuse(event):
+            parked.set()
+            raise TimeoutError
+
+        value.adapter.handle_message = refuse
+        await value.queue.accept(receipt(1, media=True))
+        await asyncio.wait_for(parked.wait(), timeout=1)
+        await asyncio.sleep(.02)
+        await value.queue.close()
+        row = json.loads(next(value.queue.root.glob("*.json")).read_text())
+        assert row["turns"][0]["admission_retry_at"] > 0
+        recovered = await harness(factory, tmp_path)
+        await asyncio.sleep(.02)
+        assert not recovered.inputs
+        await settle(recovered.queue)
+        assert len(recovered.inputs) == 1
+        await recovered.queue.close()
+    asyncio.run(run())
+
+
+def test_parked_profile_recovers_after_three_refusals(factory, tmp_path):
+    async def run():
+        value = await harness(factory, tmp_path)
+        handle = value.adapter.handle_message
+        attempts = 0
+
+        async def parked(event):
+            nonlocal attempts
+            attempts += 1
+            if attempts <= 3:
+                raise RuntimeError("runtime_draining")
+            await handle(event)
+
+        value.adapter.handle_message = parked
+        await value.queue.accept(receipt(1, media=True))
+        await settle(value.queue)
+        assert attempts == 4 and len(value.inputs) == 1
+        assert next(iter(value.queue.rows.values()))["turns"][0]["state"] == "done"
         await value.queue.close()
     asyncio.run(run())

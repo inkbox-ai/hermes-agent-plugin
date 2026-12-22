@@ -434,6 +434,13 @@ class NativeTurns(CompanionReceiver):
                 if turn["state"] != "done":
                     return
                 continue
+            # Re-read the durable deadline on restart, before preparing any
+            # context or taking an active turn slot.
+            retry_at = turn.get("admission_retry_at", 0)
+            if retry_at > time.time():
+                await asyncio.sleep(min(60, retry_at - time.time()))
+                return
+            turn.pop("admission_retry_at", None)
             await self._batch(row, turn)
             if turn["state"] != "pending":
                 continue
@@ -514,12 +521,19 @@ class NativeTurns(CompanionReceiver):
                       and not (turn.get("native_admission") or {}).get("receipt")):
                     from .native_envelope import AdmissionConflict
                     failures = turn["admission_failures"] = turn.get("admission_failures", 0) + 1
-                    if isinstance(exc, AdmissionConflict) or failures >= 3:
+                    if isinstance(exc, AdmissionConflict) or failures >= 6:
                         turn.update(state="quarantined", error_code="native_dispatch_failed")
+                        logger.error(
+                            "Native admission stopped after %d attempt(s) (%s). "
+                            "Check the Hermes gateway profile and inspect quarantined input in Inkbox doctor.",
+                            failures, type(exc).__name__,
+                        )
                     else:
-                        turn["state"] = "pending"
+                        # 5, 10, 20, 40 and 60 seconds by default. A parked
+                        # profile can need 30 seconds to become available.
+                        delay = min(60, self.retry_delay * 2 ** (failures - 1))
+                        turn.update(state="pending", admission_retry_at=time.time() + delay)
                         self._save(row)
-                        await asyncio.sleep(self.retry_delay * failures)
                         return
                 elif turn["state"] != "cancelled":
                     turn["state"] = "uncertain"
