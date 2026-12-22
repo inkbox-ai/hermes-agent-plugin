@@ -1,4 +1,4 @@
-"""Scheduled group replies pass through the adapter and the real SDK with mocked HTTP."""
+"""Scheduled WhatsApp replies pass through the adapter and the real SDK with mocked HTTP."""
 import asyncio
 import sys
 from types import SimpleNamespace as NS
@@ -9,7 +9,7 @@ import pytest
 
 from inkbox_plugin import scheduled_whatsapp
 from inkbox_plugin.adapter import send_inkbox_direct
-from tests.test_whatsapp import factory, real_identity, uid  # noqa: F401
+from tests.test_whatsapp import conversation_wire, factory, real_identity, uid  # noqa: F401
 from tests.test_whatsapp_groups import group
 
 CHAT = "whatsapp:" + uid(30)
@@ -78,7 +78,7 @@ def test_unverified_routes_cannot_redirect(gateway, router):
     adapter, post = gateway()
     for meta in (router(None), router(origin_target=False), router(origin={}), router() | {"job_id": "other"},
                  router(thread_id="whatsapp:" + uid(31)), router() | {"mode": "email"},
-                 router() | {"_inkbox_group_route": {"chat": CHAT}}):
+                 router() | {"_inkbox_whatsapp_route": {"chat": CHAT}}):
         assert not asyncio.run(adapter.send(CHAT, "result", metadata=meta)).success
     assert not asyncio.run(adapter.send("+15555550101", "result", metadata=router())).success
     assert asyncio.run(adapter.send(CHAT, "[SILENT]", metadata=router())).success
@@ -118,3 +118,25 @@ def test_unanswered_limit_is_a_definite_rejection(gateway, router, condition):
         assert "recipient reply" in result.error
     assert result.raw_response["inkbox_rejected"] is True
     assert "sensitive" not in str(result)
+
+
+def test_direct_origin_rechecks_peer_and_owner(gateway, router):
+    adapter, post = gateway()
+    get = adapter._reply_identity.get_whatsapp_conversation
+    dm = conversation_wire(uid(30), is_group=False)
+    get.return_value = NS(**dm)
+    authorize = Mock(return_value=True)
+    adapter._message_handler.__self__._is_user_authorized = authorize
+    assert asyncio.run(adapter.send(CHAT, "result", metadata=router())).success
+    source = authorize.call_args.args[0]
+    assert source.chat_type == "dm"
+    assert source.user_id == CHAT and source.user_id_alt == dm["remote_number"]
+    assert post.call_args.kwargs["json"] == {"text": "result", "conversation_id": uid(30)}
+    authorize.return_value = False
+    assert not asyncio.run(adapter.send(CHAT, "result", metadata=router())).success
+    authorize.return_value = True
+    for change in ({"agent_identity_id": uid(101)}, {"participants": ["+15555550101"]},
+                   {"is_group": True}, {"unresolved_participant_count": 1}, {"local_number": dm["remote_number"]}):
+        get.return_value = NS(**(dm | change))
+        assert not asyncio.run(adapter.send(CHAT, "result", metadata=router())).success
+    post.assert_called_once()

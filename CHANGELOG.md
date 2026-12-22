@@ -4,7 +4,8 @@
 
 - Preserve the original timestamp when retrying queued messages. Set conflicting messages aside immediately and stop after three failed attempts so later messages can proceed.
 - Keep one cached copy of an unchanged WhatsApp image across repeated refreshes. Each refresh still checks access and downloads the attachment.
-- Report when scheduled WhatsApp group delivery needs a reply from the recipient before sending can resume.
+- Return scheduled text to verified direct WhatsApp conversations as well as groups. Recheck access on every delivery.
+- Report when scheduled WhatsApp delivery needs a reply from the recipient before sending can resume.
 - Report which parts of the agent cannot confirm idle activity, without including message contents or identifiers.
 - Handle signed hosted conversation history and supply temporary references only to the current Hermes model request.
 - Keep earlier messages separate from the live request. Isolated runs restore authorized messages through Hermes session storage and expose only the available tools for the turn.

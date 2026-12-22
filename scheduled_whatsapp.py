@@ -1,4 +1,4 @@
-"""Bind a scheduled text result to its persisted WhatsApp group and execution."""
+"""Bind a scheduled text result to its persisted WhatsApp conversation and execution."""
 from __future__ import annotations
 
 import asyncio
@@ -9,11 +9,11 @@ import json
 import re
 from uuid import UUID
 
-from .whatsapp_groups import check_destination, field, valid_group
+from .whatsapp_groups import check_destination, field, is_group
 
 
 @dataclass(frozen=True)
-class _GroupRoute:
+class _WhatsAppRoute:
     job: str
     execution: str
     chat: str
@@ -26,7 +26,7 @@ def install() -> None:
     except ImportError:
         return
     original = getattr(scheduler_delivery, "_live_route_metadata", None)
-    if not callable(original) or getattr(original, "_inkbox_group_route", False):
+    if not callable(original) or getattr(original, "_inkbox_whatsapp_route", False):
         return
 
     # Hermes normally drops execution_id here. job_id alone would deduplicate
@@ -38,10 +38,10 @@ def install() -> None:
                 and str(t.chat_id).startswith("whatsapp:") and t.chat_id == thread
                 and t.origin.get("chat_id") == thread == t.origin.get("thread_id")
                 and t.origin.get("platform") == "inkbox"):
-            text = {**text, "_inkbox_group_route": _GroupRoute(t.job["id"], t.job.get("execution_id"), thread)}
+            text = {**text, "_inkbox_whatsapp_route": _WhatsAppRoute(t.job["id"], t.job.get("execution_id"), thread)}
         return thread, text, media
 
-    metadata._inkbox_group_route = True
+    metadata._inkbox_whatsapp_route = True
     scheduler_delivery._live_route_metadata = metadata
 
 
@@ -50,18 +50,18 @@ def whatsapp_route(chat, thread):
 
 
 async def send(adapter, chat, content, metadata):
-    """Return a receipt only after the current identity and group pass authorization."""
+    """Return a receipt only after the current identity and destination pass authorization."""
     from gateway.platforms.base import SendResult
 
     def rejected(error):
         return SendResult(success=False, error=error, raw_response={"inkbox_no_retry": True})
 
-    route = metadata.get("_inkbox_group_route")
-    if (not isinstance(route, _GroupRoute) or not route.job or route.job != metadata.get("job_id")
+    route = metadata.get("_inkbox_whatsapp_route")
+    if (not isinstance(route, _WhatsAppRoute) or not route.job or route.job != metadata.get("job_id")
             or chat != route.chat or metadata.get("thread_id") != chat
             or not isinstance(route.execution, str) or not re.fullmatch("[0-9a-f]{32}", route.execution)
             or metadata.get("mode") not in (None, "", "whatsapp")):
-        return rejected("Scheduled WhatsApp group origin could not be verified")
+        return rejected("Scheduled WhatsApp origin could not be verified")
     identity = getattr(adapter, "_reply_identity", None)
     if identity is None or str(identity.id) != str(getattr(adapter, "_identity_id", None)):
         return rejected("Scheduled WhatsApp identity unavailable")
@@ -69,11 +69,22 @@ async def send(adapter, chat, content, metadata):
     try:
         if str(UUID(conversation)) != conversation:
             raise ValueError()
-        group = await asyncio.to_thread(check_destination, adapter, identity, conversation)
-        if not valid_group(group):
-            raise ValueError()
+        destination = await asyncio.to_thread(check_destination, adapter, identity, conversation)
+        # check_destination checks every group participant. For a DM use the
+        # same chat and alternate sender identifiers as inbound authorization.
+        if not is_group(destination):
+            from .whatsapp import direct_destination
+
+            remote = field(destination, "remote_number")
+            if not direct_destination(destination) or remote == field(destination, "local_number"):
+                raise ValueError()
+            owner = getattr(adapter, "gateway_runner", None) or getattr(adapter._message_handler, "__self__", None)
+            source = adapter.build_source(chat_id=chat, chat_type="dm", user_id=chat,
+                                          user_id_alt=remote, user_name=remote, thread_id=chat)
+            if not owner._is_user_authorized(source):
+                raise PermissionError()
     except Exception:
-        return rejected("Scheduled WhatsApp group unavailable or unauthorized")
+        return rejected("Scheduled WhatsApp unavailable or unauthorized")
 
     key = hashlib.sha256(json.dumps([str(identity.id), route.job, route.execution]).encode()).hexdigest()
     try:
