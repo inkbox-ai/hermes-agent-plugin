@@ -560,7 +560,7 @@ test = [
 requires-dist = [
     { name = "aiohttp", specifier = ">=3.9" },
     { name = "audioop-lts", marker = "python_full_version >= '3.13'", specifier = ">=0.2.1" },
-    { name = "inkbox", specifier = ">=0.7.54,<1.0.0" },
+    { name = "inkbox", specifier = ">=0.7.63,<1.0.0" },
     { name = "pytest", marker = "extra == 'test'", specifier = ">=8" },
     { name = "ruff", marker = "extra == 'test'", specifier = ">=0.11.0,<0.16" },
     { name = "segno", specifier = ">=1.5" },
@@ -633,7 +633,7 @@ wheels = [
 
 [[package]]
 name = "inkbox"
-version = "0.7.54"
+version = "0.7.63"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "argon2-cffi" },
@@ -644,10 +644,10 @@ dependencies = [
     { name = "httpx" },
     { name = "jsonschema" },
     { name = "referencing" },
+    { name = "socksio" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/7b/de/a99c4b6b31b0729e82ceac6b07fa28565c212304527bc6d774e036c70e68/inkbox-0.7.54.tar.gz", hash = "sha256:eaf4c585f41579e225d621cb3ff4d412826d465089a11b805a0b9fb6345119f4", size = 638889, upload-time = "2026-12-12T23:26:42.468Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/39/8e/081558ede3b3b2aaab03e1d7473d3a5e5c1af56f7691f90c58a66a1c5ff9/inkbox-0.7.54-py3-none-any.whl", hash = "sha256:493b0ef7629812fe8a491c3d7e646c6e17b8d6c862d099306e3f04b2c64a7220", size = 398784, upload-time = "2026-12-12T23:26:41.014Z" },
+    { url = "https://files.pythonhosted.org/packages/f1/e7/52c78a9874006ed418f5f5c404c03357c784845321dcc18f9dfb99924a7d/inkbox-0.7.63-py3-none-any.whl", hash = "sha256:5ae910c11f946514cafe12376bc14b57419e9eb8277b039df97c2635c13ffaaa", size = 426375 },
 ]
 
 [[package]]
@@ -1138,6 +1138,15 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/1c/2e/b396f750c53f570055bf5a9fc1ace09bed2dff013c73b7afec5702a581ba/segno-1.6.6.tar.gz", hash = "sha256:e60933afc4b52137d323a4434c8340e0ce1e58cec71439e46680d4db188f11b3", size = 1628586, upload-time = "2025-03-12T22:12:53.324Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/d6/02/12c73fd423eb9577b97fc1924966b929eff7074ae6b2e15dd3d30cb9e4ae/segno-1.6.6-py3-none-any.whl", hash = "sha256:28c7d081ed0cf935e0411293a465efd4d500704072cdb039778a2ab8736190c7", size = 76503, upload-time = "2025-03-12T22:12:48.106Z" },
+]
+
+[[package]]
+name = "socksio"
+version = "1.0.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/f8/5c/48a7d9495be3d1c651198fd99dbb6ce190e2274d0f28b9051307bdec6b85/socksio-1.0.0.tar.gz", hash = "sha256:f88beb3da5b5c38b9890469de67d0cb0f9d494b78b106ca1845f96c10b91c4ac", size = 19055, upload-time = "2020-04-17T15:50:34.664Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/37/c3/6eeb6034408dac0fa653d126c9204ade96b819c936e136c5e8a6897eee9c/socksio-1.0.0-py3-none-any.whl", hash = "sha256:95dc1f15f9b34e8d7b16f06d74b8ccf48f609af32ab33c608d08761c5dcbb1f3", size = 12763, upload-time = "2020-04-17T15:50:31.878Z" },
 ]
 
 [[package]]
