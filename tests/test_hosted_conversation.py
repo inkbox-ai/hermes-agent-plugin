@@ -46,6 +46,40 @@ def test_execution_must_match_before_catalog_or_turn():
             asyncio.run(hosted.run_isolated(envelope, **bindings(envelope), broker=AsyncMock(), run_turn=AsyncMock()))
 
 
+@pytest.mark.parametrize("kind,channel", [
+    ("imessage.delivered", "imessage"),
+    ("imessage.delivery_failed", "imessage"),
+    ("imessage.reaction_received", "imessage"),
+    ("message.bounced", "email"),
+    ("message.failed", "email"),
+    ("text.delivery_failed", "sms"),
+    ("slack.message_send_failed", "slack"),
+    ("whatsapp.delivery_failed", "whatsapp"),
+])
+def test_feedback_binds_original_message_before_tool_discovery(kind, channel):
+    envelope = event(channel=channel)
+    bundle = envelope["hosted_delivery"]["conversation"]
+    bundle["history"] = []
+    feedback = {"message_id": "live", "conversation_id": "thread"}
+    if kind == "imessage.reaction_received":
+        feedback.update(reaction_id="reaction", reactor="Alex", reaction="like")
+    envelope.update(event_type=kind, data={"feedback": feedback})
+    broker = AsyncMock(return_value={"tools": [{"name": "reply"}, {"name": "task_reply"}]})
+    run_turn = AsyncMock()
+    asyncio.run(hosted.run_isolated(envelope, **bindings(envelope), broker=broker, run_turn=run_turn))
+    request = run_turn.await_args.args[0]
+    assert request["live"] == {"id": envelope["id"], "event_type": kind, "data": envelope["data"]}
+    assert request["tools"] == ["reply"]
+    for patch in ({"live_ids": ["other"]}, {"conversation_id": "other"}, {"channel": "call"},
+                  {"mode": "persistent"}, {"scope_revision": "other"}):
+        mismatched = deepcopy(envelope)
+        mismatched["hosted_delivery"]["conversation"].update(patch)
+        with pytest.raises(ValueError):
+            asyncio.run(hosted.run_isolated(mismatched, **bindings(envelope), broker=broker, run_turn=run_turn))
+    broker.assert_awaited_once()
+    run_turn.assert_awaited_once()
+
+
 def test_task_operations_are_bound_and_stable():
     envelope = event(channel="a2a")
     envelope.update(event_type="a2a.task.message", data={"task_id": "thread"})

@@ -2,6 +2,7 @@
 
 ## 0.2.48 (unreleased)
 
+- Handle delivery feedback and iMessage reactions in isolated turns bound to the original conversation.
 - Preserve the original timestamp when retrying queued messages. Set conflicting messages aside immediately and stop after three failed attempts so later messages can proceed.
 - Keep one cached copy of an unchanged WhatsApp image across repeated refreshes. Each refresh still checks access and downloads the attachment.
 - Return scheduled text to verified direct WhatsApp conversations as well as groups. Recheck access on every delivery.

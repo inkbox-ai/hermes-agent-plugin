@@ -16,6 +16,10 @@ logger = logging.getLogger(__name__)
 _HISTORY = "inkbox_history"
 _HINTS = ("facts", "memories", "recent", "history")
 _TASK_EVENTS = {"a2a.task.created", "a2a.task.message"}
+_FEEDBACK = {
+    "imessage.delivered", "imessage.delivery_failed", "imessage.reaction_received", "message.bounced",
+    "message.failed", "text.delivery_failed", "slack.message_send_failed", "whatsapp.delivery_failed",
+}
 _EVENT_CHANNELS = {
     "message.received": "email", "text.received": "sms", "imessage.received": "imessage",
     "whatsapp.received": "whatsapp", "call.ended": "call",
@@ -35,7 +39,7 @@ def verified_bundle(envelope, *, mode, identity_id, activation_id, **bindings):
     """Validate linkage after the transport has authenticated the envelope."""
     from inkbox.conversation import validate_conversation
 
-    if mode == "persistent":
+    if mode == "persistent" or envelope.get("event_type") in _FEEDBACK:
         from inkbox.conversation_delivery import bind_delivery
 
         if envelope.get("event_type") == "message.transcription_finished":
@@ -47,7 +51,10 @@ def verified_bundle(envelope, *, mode, identity_id, activation_id, **bindings):
             # Validate the retained message with the original channel's rules.
             received = "slack.thread_reply_received" if channel == "slack" else channel + ".received"
             envelope = {**envelope, "event_type": received}
-        return bind_delivery(envelope, mode=mode, activation_id=activation_id, identity_id=identity_id)
+        bundle = bind_delivery(envelope, mode=mode, activation_id=activation_id, identity_id=identity_id)
+        if any(bundle[key] != value for key, value in bindings.items()):
+            raise ValueError("Mismatched hosted conversation")
+        return bundle
 
     meta = envelope["hosted_delivery"]
     bundle = validate_conversation(meta["conversation"])
@@ -443,7 +450,7 @@ async def run_isolated(envelope, *, activation_id, identity_id, organization_id,
     kind = envelope["event_type"]
     task = kind in _TASK_EVENTS
     if (envelope["hosted_delivery"]["starts_agent"] is not True or
-            (kind not in _EVENT_CHANNELS and not (
+            (kind not in _EVENT_CHANNELS and kind not in _FEEDBACK and not (
                 kind == "message.transcription_finished" and bundle["channel"] in {"imessage", "whatsapp", "sms", "slack"}
             ))):
         raise ValueError("Invalid conversation trigger")
