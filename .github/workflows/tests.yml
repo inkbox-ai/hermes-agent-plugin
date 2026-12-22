@@ -50,7 +50,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: inkbox-ai/inkbox
-          ref: e9854d69b00538a029c2a18460c0a3ef4077c8fe
+          ref: d12ab833f0cf8862fa4a150e511618073ae701da
           path: .conversation-sdk
           persist-credentials: false
 
@@ -131,7 +131,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: inkbox-ai/inkbox
-          ref: e9854d69b00538a029c2a18460c0a3ef4077c8fe
+          ref: d12ab833f0cf8862fa4a150e511618073ae701da
           path: .conversation-sdk
           persist-credentials: false
 
