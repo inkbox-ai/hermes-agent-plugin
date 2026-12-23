@@ -26,6 +26,8 @@ def email_route(turn):
 
 def modify(owner, key, tool_call_id, args):
     """Apply the default and requester block before Hermes checks approval."""
+    if tool_call_id and key in owner.native_only_turns:
+        return None
     turn = owner.turns.get(key)
     if turn is None or not tool_call_id:
         return {"action": "block", "message": "An active native turn is required to create this schedule."}
@@ -64,6 +66,8 @@ def execute(owner, tool_name, args, original_args, next_call, session_id="", tur
     if not is_create(tool_name, args):
         return next_call(args)
     key = (session_id, turn_id)
+    if tool_call_id and key in owner.native_only_turns:
+        return next_call(args)
     turn = owner.turns.get(key)
     if turn is None or not tool_call_id:
         return _error("The schedule has no current native turn.")

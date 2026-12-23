@@ -154,6 +154,48 @@ def test_unchanged_edits_and_other_channels(native):
     assert calls == [{"action": "update", "prompt": "Edit"}, {"action": "create", "prompt": "Check site"}]
 
 
+@pytest.mark.parametrize("direct", [False, True])
+@pytest.mark.parametrize("platform,mode", [("inkbox", "sms"), ("cli", None)])
+def test_native_cron_outlives_remote_capacity_only_for_current_turn(native, direct, platform, mode):
+    from inkbox_plugin.conversation import reply_route
+
+    owner, create, calls = native
+    owner.end("session", "turn")
+    owner.turns.update({("other", str(i)): (None, frozenset(), "cli", {}) for i in range(512)})
+    token = reply_route.set({"mode": mode} if mode else None)
+    try:
+        assert "unavailable" in owner.begin("session", "turn", platform)["context"]
+    finally:
+        reply_route.reset(token)
+    assert len(owner.turns) == 512
+    assert ("session", "turn") not in owner.turns
+    assert not create(call="", direct=direct)["success"]
+    owner.end("other", "0")
+    owner.begin("session", "turn", platform)
+    assert ("session", "turn") not in owner.turns
+    assert create(prompt="Check site", direct=direct)["success"]
+    owner.end("session", "turn")
+    assert not create(call="late", direct=direct)["success"]
+    assert calls == [{"action": "create", "prompt": "Check site"}]
+
+
+@pytest.mark.parametrize("platform,mode", [("inkbox", "email"), ("inkbox", None), ("", None)])
+def test_remote_capacity_never_bypasses_email_protections(native, platform, mode):
+    from inkbox_plugin.conversation import reply_route
+
+    owner, create, calls = native
+    owner.end("session", "turn")
+    owner.turns.update({("other", str(i)): (None, frozenset(), "cli", {}) for i in range(512)})
+    token = reply_route.set({"mode": mode} if mode else None)
+    try:
+        owner.begin("session", "turn", platform)
+    finally:
+        reply_route.reset(token)
+    assert not create(direct=True)["success"]
+    assert not create()["success"]
+    assert not calls
+
+
 def test_stale_or_forged_cron_create_refused(native, monkeypatch):
     owner, create, calls = native
     assert not create(prompt=email.MARKER)["success"]

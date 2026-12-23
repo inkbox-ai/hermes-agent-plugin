@@ -30,6 +30,7 @@ class RemoteTools:
         self.remote = None
         self.catalog = []
         self.turns = {}
+        self.native_only_turns = set()
         self.schedule_warnings = set()
         self.refreshed_at = 0.0
         self.lock = threading.RLock()
@@ -115,13 +116,21 @@ class RemoteTools:
         self.refreshed_at = time.monotonic()
 
     def begin(self, session_id="", turn_id="", platform="", **kwargs):
+        from .conversation import reply_route
+
         if not session_id or not turn_id:
             return {"context": "Inkbox remote tools require a native host with turn identifiers."}
         key = (str(session_id), str(turn_id))
         with self.lock:
-            if key in self.turns:
+            if key in self.turns or key in self.native_only_turns:
                 return None
             if len(self.turns) >= 512:
+                # Native cron needs no remote catalog on non-email turns. Retain
+                # only their live IDs, never a route, client or remote authority.
+                if os.getenv("INKBOX_HOSTED_ACTIVATION_ID") and platform:
+                    mode = (reply_route.get() or {}).get("mode")
+                    if platform != "inkbox" or (mode and mode != "email"):
+                        self.native_only_turns.add(key)
                 return {"context": "Inkbox remote tools are unavailable until active turns finish."}
             warning = None
             if not self.refreshed_at or time.monotonic() - self.refreshed_at >= 300:
@@ -135,8 +144,6 @@ class RemoteTools:
             names = {tool["name"] for tool in self.catalog}
             if self.remote is not None:
                 names.update(name for name in self.compatibility if COMPATIBILITY_NAMES[name] in names)
-            from .conversation import reply_route
-
             self.turns[key] = (self.remote, frozenset(names), str(platform), deepcopy(reply_route.get() or {}))
         try:
             from .capabilities import refresh_host_tools
@@ -157,6 +164,7 @@ class RemoteTools:
         with self.lock:
             key = (str(session_id), str(turn_id))
             self.turns.pop(key, None)
+            self.native_only_turns.discard(key)
             self.schedule_warnings = {op for op in self.schedule_warnings if op[:2] != key}
 
     def approve(self, tool_name="", session_id="", turn_id="", **kwargs):
