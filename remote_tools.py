@@ -30,6 +30,7 @@ class RemoteTools:
         self.remote = None
         self.catalog = []
         self.turns = {}
+        self.schedule_warnings = set()
         self.refreshed_at = 0.0
         self.lock = threading.RLock()
 
@@ -144,13 +145,27 @@ class RemoteTools:
         except Exception:
             logger.warning("Inkbox native tool catalog refresh unavailable")
             warning = {"context": "Inkbox tools changed, but this session could not refresh its tool catalog."}
+        if os.getenv("INKBOX_HOSTED_ACTIVATION_ID"):
+            from .scheduled_email import guidance
+
+            advice = guidance(str(platform), reply_route.get() or {})
+            if advice:
+                return {"context": "\n".join(filter(None, [(warning or {}).get("context"), advice]))}
         return warning
 
     def end(self, session_id="", turn_id="", **kwargs):
         with self.lock:
-            self.turns.pop((str(session_id), str(turn_id)), None)
+            key = (str(session_id), str(turn_id))
+            self.turns.pop(key, None)
+            self.schedule_warnings = {op for op in self.schedule_warnings if op[:2] != key}
 
     def approve(self, tool_name="", session_id="", turn_id="", **kwargs):
+        if os.getenv("INKBOX_HOSTED_ACTIVATION_ID") and tool_name == "cronjob_manage":
+            from . import schedule_hook
+
+            args = kwargs.get("args")
+            if schedule_hook.is_create(tool_name, args):
+                return schedule_hook.modify(self, (str(session_id), str(turn_id)), kwargs.get("tool_call_id"), args)
         turn = self.turns.get((str(session_id), str(turn_id)))
         if turn is None or tool_name not in turn[1]:
             return None
@@ -232,3 +247,8 @@ def register(ctx):
     ctx.register_hook("pre_llm_call", remote.begin)
     ctx.register_hook("post_llm_call", remote.end)
     ctx.register_hook("pre_tool_call", remote.approve)
+    if os.getenv("INKBOX_HOSTED_ACTIVATION_ID"):
+        from functools import partial
+        from .schedule_hook import execute
+
+        ctx.register_middleware("tool_execution", partial(execute, remote))

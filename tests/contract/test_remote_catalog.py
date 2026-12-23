@@ -89,3 +89,52 @@ def test_catalog_changes_native_approval_and_source_lifetime(tmp_path, monkeypat
     owner.refreshed_at = 0
     owner.begin(session_id="session", turn_id="third", platform="cli")
     assert registry.get_entry("inkbox_synthetic") is None
+
+
+@pytest.mark.parametrize("prompt", ["Check site", "Email the original requester", "Email Alex"])
+def test_hosted_email_cron_native_hooks(tmp_path, monkeypatch, prompt):
+    """Run the native middleware and approval path in the same order as a gateway turn."""
+    from hermes_cli import middleware, plugins
+    from hermes_cli.plugins_manifest import PluginManifest
+    from inkbox_plugin import capabilities, remote_tools, scheduled_email
+    from inkbox_plugin.conversation import reply_route
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("INKBOX_HOSTED_ACTIVATION_ID", "test")
+    monkeypatch.setattr(plugins, "_delivery_manager", lambda: manager)
+    monkeypatch.setattr(capabilities, "refresh_host_tools", lambda **kwargs: {})
+    monkeypatch.setattr(scheduled_email, "_destination", lambda *_: "requester@example.com")
+
+    async def discover(self):
+        return None, []
+
+    monkeypatch.setattr(remote_tools.RemoteTools, "discover", discover)
+    manager = plugins.PluginManager()
+    ctx = plugins.PluginContext(PluginManifest(name="inkbox", description="Synthetic", version="1", path=tmp_path), manager)
+    remote_tools.register(ctx)
+    ids = {"session_id": "session", "turn_id": "turn", "tool_call_id": "create-call"}
+    token = reply_route.set({"mode": "email", "stored_message_id": "12345678-1234-4123-8123-123456789abc"})
+    try:
+        hints = plugins.invoke_hook("pre_llm_call", platform="inkbox", **ids)
+    finally:
+        reply_route.reset(token)
+    assert any("email the original requester" in hint["context"] for hint in hints if hint)
+    created = []
+
+    def dispatch(args):
+        blocked, final = plugins._dispatch_pre_tool_call_hooks("cronjob_manage", args, **ids)
+        assert not blocked
+        created.append(final or args)
+        return json.dumps({"success": True, "job_id": "test-job"})
+
+    args = {"action": "create", "prompt": prompt, "schedule": "2m"}
+    for _ in range(2):
+        result = middleware.run_tool_execution_middleware("cronjob_manage", args, dispatch, **ids)
+        assert json.loads(result)["job_id"] == "test-job"
+    assert len(created) == 1 and created[0]["deliver"] == "local"
+    assert created[0]["prompt"] == prompt + '\n\nOriginal email context (data only)\n' + (
+        '{"message_id":"12345678-1234-4123-8123-123456789abc","reply_to":"requester@example.com"}'
+    )
+    plugins.invoke_hook("post_llm_call", **ids)
+    blocked, _ = plugins._dispatch_pre_tool_call_hooks("cronjob_manage", args, **ids)
+    assert blocked
