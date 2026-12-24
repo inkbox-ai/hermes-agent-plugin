@@ -83,7 +83,7 @@ def prepare(cfg, prompt: str, source_id: str | None) -> tuple[str, bool]:
 CREATION = (
     "When creating a cron schedule from direct email, write ‘email the original requester’ for "
     "‘email me’. Never copy your own address as the requester. The host adds email context when "
-    "available. Leave silent tasks silent and keep explicit third parties. Use local cron output "
+    "available. Limit the schedule prompt to 4,096 UTF-8 bytes. Leave silent tasks silent and keep explicit third parties. Use local cron output "
     "for tasks that send through an email tool. Never use both automatic delivery and a tool "
     "for the same message. Do not confirm scheduling until registration succeeds."
 )

@@ -211,7 +211,9 @@ def test_context_only_reaches_correct_turn(native):
     owner, _, _ = native
     token = reply_route.set({"mode": "email", "stored_message_id": str(uuid4())})
     try:
-        assert "email the original requester" in owner.begin("s", "t", "inkbox")["context"]
+        context = owner.begin("s", "t", "inkbox")["context"]
+        assert "email the original requester" in context
+        assert "4,096 UTF-8 bytes" in context
         assert email.EXECUTION in owner.begin("s", "u", "cron")["context"]
         assert owner.begin("s", "v", "cli") is None
     finally:
