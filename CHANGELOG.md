@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.49 (unreleased)
+
+- Keep the requester for scheduled email replies. If an SMS recipient has opted out or has not opted in, report the refusal without retrying or waking the agent again. This also applies to self-hosted agents. A later opt-in allows new messages without replaying the refused reply.
+
 ## 0.2.48 (unreleased)
 
 - Handle delivery feedback and iMessage reactions in isolated turns bound to the original conversation.
