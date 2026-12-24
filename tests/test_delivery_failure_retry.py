@@ -1317,3 +1317,34 @@ def test_email_send_to_webhook_correlation_flow():
 
     # Verify terminal cleanup
     assert msg_id not in adapter._outbound_context
+
+
+@pytest.mark.parametrize("code", ["recipient_not_opted_in", "recipient_opted_out"])
+def test_sms_consent_stops_fallback_and_agent_recovery(code):
+    error = RuntimeError("synthetic")
+    error.status_code = 403
+    error.detail = {"error": code, "message": "private detail"}
+    identity = FakeIdentity(text_exc=error)
+    identity.send_text = Mock(wraps=identity.send_text)
+    adapter = _sms_adapter(identity)
+    result = _send_sms(adapter)
+    assert not result.success and not result.retryable
+    assert result.raw_response["error_code"] == code
+    assert adapter._send_retry_is_final(result)
+    assert "private detail" not in result.error
+    assert not adapter._enqueued
+    identity.send_text.assert_called_once()
+    # A later inbound message after consent is independent of the refusal.
+    identity._text_exc = None
+    assert _send_sms(adapter, "new reply").success
+    assert len(identity.sent_texts) == 1 and identity.sent_texts[0]["text"] == "new reply"
+
+
+@pytest.mark.parametrize("status,code", [(403, "recipient_blocked"), (403, "forbidden"),
+                                         (503, "recipient_not_opted_in"), (None, None)])
+def test_sms_consent_does_not_match_other_rejections_or_message_text(status, code):
+    error = RuntimeError("recipient_not_opted_in")
+    error.status_code = status
+    error.detail = {"error": code, "message": "recipient_not_opted_in"}
+    result = adapter_mod._sms_send_failure(error, to_number="+15555550101")
+    assert not _sms_adapter(FakeIdentity())._send_retry_is_final(result)

@@ -2102,6 +2102,16 @@ def _format_inkbox_sms_error(fields: Dict[str, Any]) -> str:
 
 def _sms_send_failure(exc: Exception, *, to_number: str) -> SendResult:
     fields = _extract_inkbox_sms_error(exc)
+    code = fields["error_code"]
+    if fields["status_code"] == 403 and code in ("recipient_not_opted_in", "recipient_opted_out"):
+        # The host checks "forbidden" to stop ledger redelivery, and the
+        # structured flag to skip formatting retries on the original send.
+        return SendResult(
+            success=False, retryable=False, error=f"Inkbox SMS forbidden (HTTP 403) [{code}]",
+            raw_response={"platform": "inkbox", "mode": "sms", "status_code": 403,
+                          "error_code": code, "category": "recipient_consent", "retryable": False,
+                          "inkbox_no_retry": True},
+        )
     logger.error(
         "[Inkbox] SMS send failed to %s: status=%s code=%s category=%s retryable=%s message=%s",
         redact_phone(to_number),
@@ -4159,6 +4169,9 @@ class InkboxAdapter(BasePlatformAdapter):
                 )
             except Exception as exc:
                 failure = _sms_send_failure(exc, to_number=conversation_id or to_number)
+                if self._send_retry_is_final(failure):
+                    # A second agent turn cannot grant recipient consent.
+                    return failure
                 await self._maybe_wake_on_send_rejection(
                     mode="sms",
                     chat_id=chat_id,
