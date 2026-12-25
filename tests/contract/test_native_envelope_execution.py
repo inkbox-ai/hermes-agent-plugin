@@ -129,6 +129,15 @@ def test_real_authority_restores_owned_event_and_delivers_once(tmp_path, monkeyp
             monkeypatch.setattr(authority, "admit_native", delayed_receipt)
         async def send(chat_id, content, reply_to=None, metadata=None, **kwargs):
             sent.append((chat_id, content, reply_route.get()))
+            if scenario == "sms_consent":
+                from inkbox_plugin.adapter import _sms_send_failure
+                from gateway.delivery_ledger import retry_not_before
+                error = RuntimeError("synthetic")
+                error.status_code = 403
+                error.detail = {"error": "recipient_not_opted_in"}
+                result = _sms_send_failure(error, to_number="+15555550101")
+                assert retry_not_before(0, result.error, 0) is None
+                return result
             if scenario == "late_delivery":
                 delivery_started.set()
                 await asyncio.wait_for(delivery_release.wait(), 5)
@@ -276,6 +285,20 @@ def test_real_authority_restores_owned_event_and_delivers_once(tmp_path, monkeyp
                 monkeypatch.setattr(authority, "_schedule", schedule)
                 schedule(receipt.ref)
             else:
+                if scenario == "sms_consent":
+                    from inkbox_plugin import native_envelope
+                    from inkbox_plugin.managed_work import DeliveryFailed
+                    # Exercise the ordinary turn path that waits for the final reply.
+                    monkeypatch.setattr(native_envelope, "has_history", lambda event: True)
+                    task = await adapter._enqueue(original)
+                    from inkbox_plugin.managed_inbox import FAILURE_CODES
+                    supported = "recipient_not_opted_in" in FAILURE_CODES
+                    reason = "recipient_not_opted_in" if supported else "Conversation turn did not complete"
+                    with pytest.raises(DeliveryFailed if supported else RuntimeError, match=reason):
+                        await asyncio.wait_for(task, 5)
+                    assert len(sent) == len(executed) == 1
+                    assert completions == [("original-event", "failure")]
+                    return
                 task = await adapter._enqueue(original)
                 if scenario != "group_interrupt" and not is_busy:
                     await task
@@ -530,3 +553,7 @@ def test_internal_a2a_uses_original_event_with_active_authority(tmp_path, monkey
             await asyncio.gather(*mutation_tasks(authority))
             authority.db.close()
     asyncio.run(run())
+
+
+def test_sms_consent_stops_native_retry(tmp_path, monkeypatch):
+    test_real_authority_restores_owned_event_and_delivers_once(tmp_path, monkeypatch, "sms", "sms_consent")
