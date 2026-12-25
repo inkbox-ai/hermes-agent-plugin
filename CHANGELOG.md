@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.49 (unreleased)
+
+- Deliver a plain "Yes" text message to the agent. It was treated as an SMS keyword and dropped.
+
 ## 0.2.48 (unreleased)
 
 - Handle delivery feedback and iMessage reactions in isolated turns bound to the original conversation.
