@@ -1489,6 +1489,8 @@ def _reconcile_call_subscription(
     )
 
 
+# Texts Inkbox answers itself, so they never start a turn. "yes" is not one:
+# it is an ordinary answer and must reach the agent.
 SMS_CONTROL_WORDS = frozenset({
     "start",
     "stop",
@@ -1497,7 +1499,6 @@ SMS_CONTROL_WORDS = frozenset({
     "cancel",
     "end",
     "quit",
-    "yes",
     "subscribe",
     "info",
     "unsubscribe",

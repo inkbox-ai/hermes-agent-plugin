@@ -4,6 +4,8 @@ import sys
 import types
 from pathlib import Path
 
+import pytest
+
 
 ROOT = Path(__file__).resolve().parents[1]
 pkg = types.ModuleType("inkbox_plugin")
@@ -327,6 +329,65 @@ def test_unknown_inbound_sms_uses_conversation_session_key(monkeypatch):
     assert events[0].source.thread_id == "sms:conv-direct"
     assert adapter._last_inbound_modality["sms:conv-direct"] == "sms"
     assert adapter._last_inbound_sms["sms:conv-direct"]["conversation_id"] == "conv-direct"
+
+
+@pytest.mark.parametrize(
+    ("text", "reaches_agent"),
+    [
+        ("Yes", True),
+        (" YES ", True),
+        ("START", False),
+        ("stop", False),
+        ("Subscribe", False),
+        ("HELP", False),
+    ],
+)
+def test_inbound_sms_yes_reaches_agent_but_keywords_do_not(monkeypatch, text, reaches_agent):
+    identity = FakeIdentity()
+
+    async def _inline_to_thread(func, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    async def _resolve_contact_full(**_kwargs):
+        return None
+
+    events = []
+
+    async def _enqueue_sms_text_event(event):
+        events.append(event)
+
+    monkeypatch.setattr(adapter_mod.asyncio, "to_thread", _inline_to_thread)
+    monkeypatch.setattr(
+        adapter_mod,
+        "web",
+        types.SimpleNamespace(Response=lambda **kwargs: types.SimpleNamespace(**kwargs)),
+    )
+    adapter = _new_test_adapter()
+    adapter._inkbox = FakeInkboxClient(identity)
+    adapter._identity_handle = "agent"
+    adapter._seen_request_ids = {}
+    adapter._last_inbound_modality = {}
+    adapter._last_inbound_sms = {}
+    adapter._resolve_contact_full = _resolve_contact_full
+    adapter._enqueue_sms_text_event = _enqueue_sms_text_event
+
+    response = asyncio.run(adapter._on_text_received({
+        "event_type": "text.received",
+        "data": {
+            "text_message": {
+                "id": "txt-word",
+                "direction": "inbound",
+                "remote_phone_number": "+15555550101",
+                "conversation_id": "conv-direct",
+                "text": text,
+            },
+        },
+    }))
+
+    assert response.status == 200
+    assert len(events) == int(reaches_agent)
+    if reaches_agent:
+        assert text.strip() in events[0].text
 
 
 def test_duplicate_inbound_sms_event_id_does_not_enqueue_twice(monkeypatch):
