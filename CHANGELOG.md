@@ -1,8 +1,11 @@
 # Changelog
 
-## 0.2.48 (unreleased)
+## 0.2.49 (unreleased)
 
 - Deliver a plain "Yes" text message to the agent. It was treated as an SMS keyword and dropped.
+
+## 0.2.48 (unreleased)
+
 - Handle delivery feedback and iMessage reactions in isolated turns bound to the original conversation.
 - Preserve the original timestamp when retrying queued messages. Set conflicting messages aside immediately and stop after three failed attempts so later messages can proceed.
 - Keep one cached copy of an unchanged WhatsApp image across repeated refreshes. Each refresh still checks access and downloads the attachment.
