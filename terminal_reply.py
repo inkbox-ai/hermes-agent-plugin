@@ -92,13 +92,12 @@ async def send(remote, client, identity_handle, bound, arguments, journal_path, 
             or recipients is None
         ):
             raise RemoteToolError("The original email reply destination is unavailable")
-        sender = getattr(original, "from_address", None)
-        if sender_only and (not isinstance(sender, str) or not sender.strip()):
-            raise RemoteToolError("The original sender is unavailable")
+        if sender_only and (len(recipients.to) != 1 or not recipients.to[0].strip()):
+            raise RemoteToolError("The original reply address is unavailable")
         payload = {
             "message_id": bound["source_id"],
             "reply_all": not sender_only,
-            "approved_recipients": {"to": [sender] if sender_only else list(recipients.to), "cc": [] if sender_only else list(recipients.cc), "bcc": []},
+            "approved_recipients": {"to": list(recipients.to), "cc": [] if sender_only else list(recipients.cc), "bcc": []},
             "body_text": text,
             "idempotency_key": operation,
         }

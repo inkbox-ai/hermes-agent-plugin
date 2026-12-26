@@ -138,8 +138,8 @@ def test_sender_only_reply_uses_stored_sender_and_settles_once(tmp_path):
         remote = RemoteMcp(api_key="synthetic", base_url="https://example.test", identity="example", journal_path=path)
         bound = source("email", {"message_id": "parent"})
         original = SimpleNamespace(
-            id="parent", direction="inbound", from_address="author@example.test",
-            reply_all_recipients=SimpleNamespace(to=["other@example.test"], cc=["copy@example.test"]),
+            id="parent", direction="inbound", from_address="author@example.test", reply_to="reply@example.test",
+            reply_all_recipients=SimpleNamespace(to=["reply@example.test"], cc=["copy@example.test"]),
         )
         client = SimpleNamespace(get_identity=lambda _: SimpleNamespace(get_message=lambda _: original))
         calls = []
@@ -148,16 +148,20 @@ def test_sender_only_reply_uses_stored_sender_and_settles_once(tmp_path):
             kwargs["before_submit"]()
             calls.append(args)
             return {"content": [], "structuredContent": {
-                "id": "sent", "direction": "outbound", "to_addresses": ["author@example.test"],
+                "id": "sent", "direction": "outbound", "to_addresses": ["reply@example.test"],
             }}
 
         remote.call = call
         args = {"text": "Done", "audience": "sender"}
+        original.reply_all_recipients.to = []
+        with pytest.raises(RemoteToolError):
+            await send(remote, client, "example", bound, args, path, lambda: None)
+        original.reply_all_recipients.to = [original.reply_to]
         for _ in range(2):
             await send(remote, client, "example", bound, args, path, lambda: None)
         assert len(calls) == 1
         assert calls[0]["reply_all"] is False
-        assert calls[0]["approved_recipients"] == {"to": ["author@example.test"], "cc": [], "bcc": []}
+        assert calls[0]["approved_recipients"] == {"to": ["reply@example.test"], "cc": [], "bcc": []}
         assert blocked(remote, bound, path)
         with pytest.raises(RemoteToolError):
             await send(remote, client, "example", bound, dict(args, audience="other"), path, lambda: None)
