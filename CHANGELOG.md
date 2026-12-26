@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.50 (unreleased)
+
+- Choose sender-only delivery for final email replies with `inkbox_reply_current`. The default remains reply-all.
+
 ## 0.2.49 (unreleased)
 
 - Deliver a plain "Yes" text message to the agent. It was treated as an SMS keyword and dropped.

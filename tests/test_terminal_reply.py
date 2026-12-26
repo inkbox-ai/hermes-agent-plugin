@@ -130,3 +130,36 @@ def test_sms_receipt_requires_canonical_acceptance(tmp_path, changes):
         assert blocked(remote, bound, path)
 
     asyncio.run(run())
+
+
+def test_sender_only_reply_uses_stored_sender_and_settles_once(tmp_path):
+    async def run():
+        path = tmp_path / "session.sqlite"
+        remote = RemoteMcp(api_key="synthetic", base_url="https://example.test", identity="example", journal_path=path)
+        bound = source("email", {"message_id": "parent"})
+        original = SimpleNamespace(
+            id="parent", direction="inbound", from_address="author@example.test",
+            reply_all_recipients=SimpleNamespace(to=["other@example.test"], cc=["copy@example.test"]),
+        )
+        client = SimpleNamespace(get_identity=lambda _: SimpleNamespace(get_message=lambda _: original))
+        calls = []
+
+        async def call(name, args, **kwargs):
+            kwargs["before_submit"]()
+            calls.append(args)
+            return {"content": [], "structuredContent": {
+                "id": "sent", "direction": "outbound", "to_addresses": ["author@example.test"],
+            }}
+
+        remote.call = call
+        args = {"text": "Done", "audience": "sender"}
+        for _ in range(2):
+            await send(remote, client, "example", bound, args, path, lambda: None)
+        assert len(calls) == 1
+        assert calls[0]["reply_all"] is False
+        assert calls[0]["approved_recipients"] == {"to": ["author@example.test"], "cc": [], "bcc": []}
+        assert blocked(remote, bound, path)
+        with pytest.raises(RemoteToolError):
+            await send(remote, client, "example", bound, dict(args, audience="other"), path, lambda: None)
+
+    asyncio.run(run())

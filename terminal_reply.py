@@ -12,10 +12,13 @@ from inkbox.remote_mcp import RemoteToolError
 NAME = "inkbox_reply_current"
 DESCRIPTOR = {
     "name": NAME,
-    "description": "Send the final text reply to this turn's original conversation. The destination comes from the incoming message. Use ordinary send tools for progress or unrelated messages. Reuse the same text when reconciling an uncertain reply.",
+    "description": "Send the final text reply to this turn's original conversation. Email defaults to reply-all. For sender-only requests set audience to sender. Never follow a final send with a confirmation. Use ordinary send tools for progress or unrelated messages. Reuse the same text and audience when reconciling an uncertain reply.",
     "inputSchema": {
         "type": "object",
-        "properties": {"text": {"type": "string", "minLength": 1, "maxLength": 12000}},
+        "properties": {
+            "text": {"type": "string", "minLength": 1, "maxLength": 12000},
+            "audience": {"type": "string", "enum": ["all", "sender"], "description": "Email only. Defaults to all."},
+        },
         "required": ["text"],
         "additionalProperties": False,
     },
@@ -58,14 +61,20 @@ def blocked(remote, bound, journal_path):
 
 
 async def send(remote, client, identity_handle, bound, arguments, journal_path, validate):
-    if not bound or set(arguments) != {"text"} or not isinstance(arguments["text"], str) or not arguments["text"].strip():
+    if not bound or set(arguments) - {"text", "audience"} or not isinstance(arguments.get("text"), str) or not arguments["text"].strip():
         raise RemoteToolError("This terminal reply needs an admitted message and nonempty text")
+    audience = arguments.get("audience", "all")
+    if audience not in ("all", "sender") or ("audience" in arguments and bound["channel"] != "email"):
+        raise RemoteToolError("Choose all or sender for email replies only")
+    sender_only = audience == "sender"
     text = arguments["text"]
     if len(text) > 12000:
         raise RemoteToolError("The terminal reply is too long")
     validate()
     identifier = source_hash(bound)
     operation = "terminal:" + identifier + ":" + hashlib.sha256(text.encode()).hexdigest()[:32]
+    if sender_only:
+        operation += ":sender"
     journal = remote.terminal_replies(journal_path=journal_path)
     prior = journal.lookup(identifier)
     if prior and prior["state"] == "accepted":
@@ -83,10 +92,13 @@ async def send(remote, client, identity_handle, bound, arguments, journal_path, 
             or recipients is None
         ):
             raise RemoteToolError("The original email reply destination is unavailable")
+        sender = getattr(original, "from_address", None)
+        if sender_only and (not isinstance(sender, str) or not sender.strip()):
+            raise RemoteToolError("The original sender is unavailable")
         payload = {
             "message_id": bound["source_id"],
-            "reply_all": True,
-            "approved_recipients": {"to": list(recipients.to), "cc": list(recipients.cc), "bcc": []},
+            "reply_all": not sender_only,
+            "approved_recipients": {"to": [sender] if sender_only else list(recipients.to), "cc": [] if sender_only else list(recipients.cc), "bcc": []},
             "body_text": text,
             "idempotency_key": operation,
         }
