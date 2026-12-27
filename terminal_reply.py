@@ -58,7 +58,7 @@ def blocked(remote, bound, journal_path):
     except Exception:
         logging.getLogger(__name__).warning("Terminal reply receipt unavailable; automatic reply withheld")
         return True
-    return bool(receipt and (receipt["state"] == "accepted" or receipt["state"] == "pending"))
+    return bool(receipt and (receipt["state"] != "rejected" or receipt["operation_id"].partition(":retry:")[0].endswith(":sender")))
 
 
 def current_email(bound, arguments):
@@ -85,14 +85,14 @@ def _email_rejected(result):
                         "Forwarded API request conflicted with current state (upstream_status=409): "
                         "Reply recipients do not match the selected message."))
     return code in (
-        "invalid_arguments", "mailbox_not_assigned", "mailbox_inactive",
+        "invalid_arguments", "temporarily_unavailable", "mailbox_not_assigned", "mailbox_inactive",
         "forwarded_api_400", "forwarded_api_401", "forwarded_api_403",
         "forwarded_api_404", "forwarded_api_422", "forwarded_api_429",
     )
 
 
 async def _attempt(remote, journal, key, tool, arguments, digest, validate, **options):
-    operation = options["call_identity"]
+    operation = options.pop("journal_operation", options["call_identity"])
     reserved = False
     prior = None
 
@@ -126,9 +126,11 @@ async def direct_reply(remote, bound, arguments, path, validate, **options):
     journal = remote.terminal_replies(journal_path=path)
     key = source_hash(bound)
     operation = options["call_identity"]
+    if arguments.get("reply_all") is not True:
+        operation = hashlib.sha256(operation.encode()).hexdigest() + ":sender"
     digest = hashlib.sha256(json.dumps(arguments, sort_keys=True).encode()).hexdigest()
     result = await _attempt(
-        remote, journal, key, "inkbox_email_reply", arguments, digest, validate, **options
+        remote, journal, key, "inkbox_email_reply", arguments, digest, validate, journal_operation=operation, **options
     )
     receipt = result.get("structuredContent")
     if (not result.get("isError") and isinstance(receipt, dict)
@@ -151,10 +153,16 @@ async def send(remote, client, identity_handle, bound, arguments, journal_path, 
     validate()
     identifier = source_hash(bound)
     operation = "terminal:" + identifier + ":" + hashlib.sha256(text.encode()).hexdigest()[:32]
-    if sender_only:
-        operation += ":sender"
     journal = remote.terminal_replies(journal_path=journal_path)
     prior = journal.lookup(identifier)
+    if sender_only:
+        operation += ":sender"
+    # A definite rejection can outlive the original continuation.
+    if prior and prior["state"] == "rejected":
+        attempt = hashlib.sha256(prior["operation_id"].encode()).hexdigest()[:32]
+        operation += ":retry:" + attempt
+    elif prior and prior["state"] == "pending" and prior["operation_id"].partition(":retry:")[0] == operation:
+        operation = prior["operation_id"]
     if prior and prior["state"] == "accepted":
         return {
             "content": [{"type": "text", "text": "An earlier reply was accepted. No new message was sent."}],
@@ -255,4 +263,4 @@ def adapter_blocked(adapter, route):
     except Exception:
         logging.getLogger(__name__).warning("Terminal reply receipt unavailable; automatic reply withheld")
         return True
-    return bool(receipt and (receipt["state"] == "accepted" or receipt["state"] == "pending"))
+    return bool(receipt and (receipt["state"] != "rejected" or receipt["operation_id"].partition(":retry:")[0].endswith(":sender")))

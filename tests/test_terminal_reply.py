@@ -208,6 +208,7 @@ def test_direct_reply_confirmation_and_uncertainty(tmp_path):
     ("forwarded_api_409", "Forwarded API request conflicted with current state (upstream_status=409): "
                           "Reply recipients do not match the selected message.", True),
     ("forwarded_api_409", "idempotency_in_progress", False),
+    ("temporarily_unavailable", "Retry shortly", True),
     ("invalid_arguments", "Invalid reply", True),
     ("forwarded_api_429", "Rate limited", True),
     ("forwarded_api_503", "Unavailable", False),
@@ -241,6 +242,7 @@ def test_correcting_rejected_direct_reply(tmp_path, code, message, retryable):
         await reply("first")
         if retryable:
             assert journal.lookup(key)["state"] == "rejected"
+            assert blocked(remote, bound, path)
             await reply("corrected")
             assert journal.lookup(key)["accepted_id"] == "corrected"
             earlier = await send(remote, None, "example", bound, {"text": "Another reply"}, path, lambda: None)
@@ -250,5 +252,37 @@ def test_correcting_rejected_direct_reply(tmp_path, code, message, retryable):
             with pytest.raises(RemoteToolError, match="pending"):
                 await reply("corrected")
             assert len(calls) == 1
+
+    asyncio.run(run())
+
+def test_private_rejection_withholds_group_text_and_renews_only_after_rejection(tmp_path):
+    async def run():
+        path = tmp_path / "replies.sqlite"
+        remote = RemoteMcp(api_key="synthetic", base_url="https://example.test", identity="example", journal_path=path)
+        bound = source("email", {"message_id": "current"})
+        original = SimpleNamespace(id="current", direction="inbound",
+                                   reply_all_recipients=SimpleNamespace(to=["me@example.test"], cc=["cc@example.test"]))
+        client = SimpleNamespace(get_identity=lambda _: SimpleNamespace(get_message=lambda _: original))
+        operations = []
+
+        async def call(name, args, **options):
+            options["before_submit"]()
+            operations.append(options["call_identity"])
+            if len(operations) == 1:
+                return {"isError": True, "_meta": {"inkbox/error": {"code": "temporarily_unavailable"}}}
+            if len(operations) == 2:
+                raise TimeoutError()
+            return {"structuredContent": {"id": "sent", "direction": "outbound", "to_addresses": ["me@example.test"]}}
+
+        remote.call = call
+        async def reply():
+            return await send(remote, client, "example", bound, {"text": "Hello", "audience": "sender"}, path, lambda: None)
+
+        await reply()
+        assert blocked(remote, bound, path)
+        with pytest.raises(TimeoutError):
+            await reply()
+        await reply()
+        assert operations[0] != operations[1] == operations[2]
 
     asyncio.run(run())

@@ -225,10 +225,13 @@ class RemoteTools:
                 )
                 return json.dumps(result, separators=(",", ":"))
             except Exception:
+                message = "Inkbox tool unavailable or no longer authorized"
+                if name in (terminal_reply.NAME, "inkbox_email_reply"):
+                    message = "A reply may already have been sent. Do not send another message."
                 return json.dumps(
                     {
                         "isError": True,
-                        "content": [{"type": "text", "text": "Inkbox tool unavailable or no longer authorized"}],
+                        "content": [{"type": "text", "text": message}],
                     }
                 )
 
