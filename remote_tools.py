@@ -206,6 +206,14 @@ class RemoteTools:
                             client.close()
 
                     return json.dumps(_run_async(reply()), separators=(",", ":"))
+                if name == "inkbox_email_reply" and turn[3]:
+                    bound = terminal_reply.route_source(turn[3])
+                    if terminal_reply.current_email(bound, arguments):
+                        result = _run_async(terminal_reply.direct_reply(
+                            turn[0], bound, arguments, terminal_reply.journal_path(turn[3]["chat_id"]),
+                            validate, call_identity=operation, journal_path=journal,
+                        ))
+                        return json.dumps(result, separators=(",", ":"))
                 result = _run_async(
                     turn[0].call(
                         COMPATIBILITY_NAMES.get(name, name),
@@ -217,10 +225,13 @@ class RemoteTools:
                 )
                 return json.dumps(result, separators=(",", ":"))
             except Exception:
+                message = "Inkbox tool unavailable or no longer authorized"
+                if name in (terminal_reply.NAME, "inkbox_email_reply"):
+                    message = "A reply may already have been sent. Do not send another message."
                 return json.dumps(
                     {
                         "isError": True,
-                        "content": [{"type": "text", "text": "Inkbox tool unavailable or no longer authorized"}],
+                        "content": [{"type": "text", "text": message}],
                     }
                 )
 

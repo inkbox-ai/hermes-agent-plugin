@@ -27,7 +27,7 @@ def test_terminal_reply_reconciles_uncertainty_and_separates_new_source(tmp_path
 
         remote.call = call
         with pytest.raises(RemoteToolError, match="lost response"):
-            await send(remote, None, "example", bound, {"text": "Finished"}, path, lambda: None)
+            await send(remote, None, "example", bound, {"text": "Finished", "audience": "all"}, path, lambda: None)
         reopened = RemoteMcp(api_key="synthetic", base_url="https://inkbox.ai", identity="example", journal_path=path)
         assert blocked(reopened, bound, path)
         with pytest.raises(RemoteToolError, match="pending"):
@@ -128,5 +128,161 @@ def test_sms_receipt_requires_canonical_acceptance(tmp_path, changes):
         with pytest.raises(RemoteToolError):
             await send(remote, None, "example", bound, {"text": "Finished"}, path, lambda: None)
         assert blocked(remote, bound, path)
+
+    asyncio.run(run())
+
+
+def test_sender_only_reply_uses_stored_sender_and_settles_once(tmp_path):
+    async def run():
+        path = tmp_path / "session.sqlite"
+        remote = RemoteMcp(api_key="synthetic", base_url="https://example.test", identity="example", journal_path=path)
+        bound = source("email", {"message_id": "parent"})
+        original = SimpleNamespace(
+            id="parent", direction="inbound", from_address="author@example.test", reply_to="reply@example.test",
+            reply_all_recipients=SimpleNamespace(to=["reply@example.test"], cc=["copy@example.test"]),
+        )
+        client = SimpleNamespace(get_identity=lambda _: SimpleNamespace(get_message=lambda _: original))
+        calls = []
+
+        async def call(name, args, **kwargs):
+            kwargs["before_submit"]()
+            calls.append(args)
+            return {"content": [], "structuredContent": {
+                "id": "sent", "direction": "outbound", "to_addresses": ["reply@example.test"],
+            }}
+
+        remote.call = call
+        args = {"text": "Done", "audience": "sender"}
+        original.reply_all_recipients.to = []
+        with pytest.raises(RemoteToolError):
+            await send(remote, client, "example", bound, args, path, lambda: None)
+        original.reply_all_recipients.to = [original.reply_to]
+        for _ in range(2):
+            await send(remote, client, "example", bound, args, path, lambda: None)
+        assert len(calls) == 1
+        assert calls[0]["reply_all"] is False
+        assert calls[0]["approved_recipients"] == {"to": ["reply@example.test"], "cc": [], "bcc": []}
+        assert blocked(remote, bound, path)
+        with pytest.raises(RemoteToolError):
+            await send(remote, client, "example", bound, dict(args, audience="other"), path, lambda: None)
+
+    asyncio.run(run())
+
+
+def test_direct_reply_confirmation_and_uncertainty(tmp_path):
+    from inkbox_plugin.terminal_reply import current_email, direct_reply, source_hash
+
+    async def run():
+        parent = "03f5d985-beaf-459b-b87a-68bf67e678d2"
+        bound = source("email", {"message_id": parent})
+        args = {"message_id": parent.upper()}
+        assert current_email(bound, args)
+        assert not current_email(bound, {"message_id": "other"})
+        assert not current_email(source("sms", {"message_id": parent}), args)
+        path = tmp_path / "replies.sqlite"
+        remote = RemoteMcp(api_key="synthetic", base_url="https://example.test", identity="example", journal_path=path)
+        journal = remote.terminal_replies()
+        replies = iter([
+            {"isError": True},
+            {"isError": True, "_meta": {"inkbox/error": {"code": "invalid_arguments"}}},
+            {"structuredContent": {"direction": "outbound", "id": "sent"}},
+        ])
+
+        async def call(name, arguments, **kwargs):
+            kwargs["before_execute"]()
+            kwargs["before_submit"]()
+            return next(replies)
+
+        remote.call = call
+        for state in ("pending", "pending", "accepted"):
+            await direct_reply(remote, bound, args, path, lambda: None, call_identity="call")
+            entry = journal.lookup(source_hash(bound))
+            assert entry["submitted"] and entry["state"] == state
+        with pytest.raises(RemoteToolError):
+            await direct_reply(remote, bound, args, path, lambda: None, call_identity="another")
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("code, message, retryable", [
+    ("forwarded_api_409", "Forwarded API request conflicted with current state (upstream_status=409): "
+                          "Reply recipients do not match the selected message.", True),
+    ("forwarded_api_409", "idempotency_in_progress", False),
+    ("temporarily_unavailable", "Retry shortly", True),
+    ("invalid_arguments", "Invalid reply", True),
+    ("forwarded_api_429", "Rate limited", True),
+    ("forwarded_api_503", "Unavailable", False),
+])
+def test_correcting_rejected_direct_reply(tmp_path, code, message, retryable):
+    from inkbox_plugin.terminal_reply import direct_reply, source_hash
+
+    async def run():
+        path = tmp_path / "reply.sqlite"
+        remote = RemoteMcp(api_key="synthetic", base_url="https://example.test", identity="example", journal_path=path)
+        bound = source("email", {"message_id": "parent"})
+        journal = remote.terminal_replies()
+        key = source_hash(bound)
+        calls = []
+
+        async def call(name, arguments, **kwargs):
+            kwargs["before_submit"]()
+            assert journal.lookup(key)["state"] == "pending"
+            assert blocked(remote, bound, path)
+            calls.append(arguments)
+            if len(calls) == 1:
+                return {"isError": True, "_meta": {"inkbox/error": {"code": code}},
+                        "content": [{"type": "text", "text": message}]}
+            return {"structuredContent": {"direction": "outbound", "id": "corrected"}}
+
+        remote.call = call
+        async def reply(operation):
+            return await direct_reply(remote, bound, {"message_id": "parent", "body_text": operation},
+                                      path, lambda: None, call_identity=operation)
+
+        await reply("first")
+        if retryable:
+            assert journal.lookup(key)["state"] == "rejected"
+            assert blocked(remote, bound, path)
+            await reply("corrected")
+            assert journal.lookup(key)["accepted_id"] == "corrected"
+            earlier = await send(remote, None, "example", bound, {"text": "Another reply"}, path, lambda: None)
+            assert "No new message" in earlier["content"][0]["text"]
+            assert len(calls) == 2
+        else:
+            with pytest.raises(RemoteToolError, match="pending"):
+                await reply("corrected")
+            assert len(calls) == 1
+
+    asyncio.run(run())
+
+def test_private_rejection_withholds_group_text_and_renews_only_after_rejection(tmp_path):
+    async def run():
+        path = tmp_path / "replies.sqlite"
+        remote = RemoteMcp(api_key="synthetic", base_url="https://example.test", identity="example", journal_path=path)
+        bound = source("email", {"message_id": "current"})
+        original = SimpleNamespace(id="current", direction="inbound",
+                                   reply_all_recipients=SimpleNamespace(to=["me@example.test"], cc=["cc@example.test"]))
+        client = SimpleNamespace(get_identity=lambda _: SimpleNamespace(get_message=lambda _: original))
+        operations = []
+
+        async def call(name, args, **options):
+            options["before_submit"]()
+            operations.append(options["call_identity"])
+            if len(operations) == 1:
+                return {"isError": True, "_meta": {"inkbox/error": {"code": "temporarily_unavailable"}}}
+            if len(operations) == 2:
+                raise TimeoutError()
+            return {"structuredContent": {"id": "sent", "direction": "outbound", "to_addresses": ["me@example.test"]}}
+
+        remote.call = call
+        async def reply():
+            return await send(remote, client, "example", bound, {"text": "Hello", "audience": "sender"}, path, lambda: None)
+
+        await reply()
+        assert blocked(remote, bound, path)
+        with pytest.raises(TimeoutError):
+            await reply()
+        await reply()
+        assert operations[0] != operations[1] == operations[2]
 
     asyncio.run(run())

@@ -65,3 +65,12 @@ def test_excluded_tool_call_is_refused(monkeypatch, tmp_path):
     monkeypatch.setenv("INKBOX_REMOTE_TOOLS_EXCLUDE", "inkbox_notes_list")
     assert json.loads(owner.handler("inkbox_notes_list")({}))["isError"] is True
     assert calls == ["inkbox_notes_list"]
+
+
+def test_reply_failure_does_not_invite_fallback(monkeypatch):
+    import json
+
+    monkeypatch.setitem(sys.modules, "tools.approval_context", None)
+    for name in ("inkbox_reply_current", "inkbox_email_reply"):
+        result = json.loads(RemoteTools(None).handler(name)({}))
+        assert result["isError"] and "Do not send another" in result["content"][0]["text"]
