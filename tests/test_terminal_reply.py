@@ -27,7 +27,7 @@ def test_terminal_reply_reconciles_uncertainty_and_separates_new_source(tmp_path
 
         remote.call = call
         with pytest.raises(RemoteToolError, match="lost response"):
-            await send(remote, None, "example", bound, {"text": "Finished"}, path, lambda: None)
+            await send(remote, None, "example", bound, {"text": "Finished", "audience": "all"}, path, lambda: None)
         reopened = RemoteMcp(api_key="synthetic", base_url="https://inkbox.ai", identity="example", journal_path=path)
         assert blocked(reopened, bound, path)
         with pytest.raises(RemoteToolError, match="pending"):
@@ -165,5 +165,36 @@ def test_sender_only_reply_uses_stored_sender_and_settles_once(tmp_path):
         assert blocked(remote, bound, path)
         with pytest.raises(RemoteToolError):
             await send(remote, client, "example", bound, dict(args, audience="other"), path, lambda: None)
+
+    asyncio.run(run())
+
+
+def test_direct_reply_confirmation_and_uncertainty(tmp_path):
+    from inkbox_plugin.terminal_reply import current_email, direct_reply, source_hash
+
+    async def run():
+        parent = "03f5d985-beaf-459b-b87a-68bf67e678d2"
+        bound = source("email", {"message_id": parent})
+        args = {"message_id": parent.upper()}
+        assert current_email(bound, args)
+        assert not current_email(bound, {"message_id": "other"})
+        assert not current_email(source("sms", {"message_id": parent}), args)
+        path = tmp_path / "replies.sqlite"
+        remote = RemoteMcp(api_key="synthetic", base_url="https://example.test", identity="example", journal_path=path)
+        journal = remote.terminal_replies()
+        replies = iter([{"isError": True}, {"structuredContent": {"direction": "outbound", "id": "sent"}}])
+
+        async def call(name, arguments, **kwargs):
+            kwargs["before_execute"]()
+            kwargs["before_submit"]()
+            return next(replies)
+
+        remote.call = call
+        for state in ("pending", "accepted"):
+            await direct_reply(remote, bound, args, path, lambda: None, call_identity="call")
+            entry = journal.lookup(source_hash(bound))
+            assert entry["submitted"] and entry["state"] == state
+        with pytest.raises(RemoteToolError):
+            await direct_reply(remote, bound, args, path, lambda: None, call_identity="another")
 
     asyncio.run(run())

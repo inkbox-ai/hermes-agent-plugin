@@ -453,8 +453,7 @@ _REPLY_AUTOSEND_DIRECTIVES: Dict[str, str] = {
     "imessage": "Your reply in this iMessage thread is sent automatically — just "
     "write it. Only call inkbox_send_imessage to reach a DIFFERENT conversation or "
     "person, never to reply here (that sends your message twice).",
-    "email": "Email replies are sent automatically to everyone, including CC. For a sender-only request use inkbox_reply_current with audience=sender when available. Never put a private answer in an automatic reply. After a direct email reply by tool, return exactly [SILENT] without a confirmation. Only call inkbox_send_email to email a DIFFERENT thread or "
-    "recipient, never to reply here (that sends your message twice).",
+    "email": "Email replies are sent automatically to everyone, including CC. For a sender-only request use inkbox_reply_current with audience=sender when available. Never put a private answer in an automatic reply. After a direct email reply by tool, return exactly [SILENT] without a confirmation. If inkbox_reply_current is unavailable, send privately with inkbox_send_email only to the verified reply address, or return [SILENT] if unsure.",
     "slack": "You are replying in Slack. Your reply is sent automatically to the "
     "original conversation/thread — just write it. Only call inkbox_slack_send_message "
     "for an explicitly requested separate message, never to duplicate your reply here. "
