@@ -182,7 +182,11 @@ def test_direct_reply_confirmation_and_uncertainty(tmp_path):
         path = tmp_path / "replies.sqlite"
         remote = RemoteMcp(api_key="synthetic", base_url="https://example.test", identity="example", journal_path=path)
         journal = remote.terminal_replies()
-        replies = iter([{"isError": True}, {"structuredContent": {"direction": "outbound", "id": "sent"}}])
+        replies = iter([
+            {"isError": True},
+            {"isError": True, "_meta": {"inkbox/error": {"code": "invalid_arguments"}}},
+            {"structuredContent": {"direction": "outbound", "id": "sent"}},
+        ])
 
         async def call(name, arguments, **kwargs):
             kwargs["before_execute"]()
@@ -190,11 +194,61 @@ def test_direct_reply_confirmation_and_uncertainty(tmp_path):
             return next(replies)
 
         remote.call = call
-        for state in ("pending", "accepted"):
+        for state in ("pending", "pending", "accepted"):
             await direct_reply(remote, bound, args, path, lambda: None, call_identity="call")
             entry = journal.lookup(source_hash(bound))
             assert entry["submitted"] and entry["state"] == state
         with pytest.raises(RemoteToolError):
             await direct_reply(remote, bound, args, path, lambda: None, call_identity="another")
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("code, message, retryable", [
+    ("forwarded_api_409", "Forwarded API request conflicted with current state (upstream_status=409): "
+                          "Reply recipients do not match the selected message.", True),
+    ("forwarded_api_409", "idempotency_in_progress", False),
+    ("invalid_arguments", "Invalid reply", True),
+    ("forwarded_api_429", "Rate limited", True),
+    ("forwarded_api_503", "Unavailable", False),
+])
+def test_correcting_rejected_direct_reply(tmp_path, code, message, retryable):
+    from inkbox_plugin.terminal_reply import direct_reply, source_hash
+
+    async def run():
+        path = tmp_path / "reply.sqlite"
+        remote = RemoteMcp(api_key="synthetic", base_url="https://example.test", identity="example", journal_path=path)
+        bound = source("email", {"message_id": "parent"})
+        journal = remote.terminal_replies()
+        key = source_hash(bound)
+        calls = []
+
+        async def call(name, arguments, **kwargs):
+            kwargs["before_submit"]()
+            assert journal.lookup(key)["state"] == "pending"
+            assert blocked(remote, bound, path)
+            calls.append(arguments)
+            if len(calls) == 1:
+                return {"isError": True, "_meta": {"inkbox/error": {"code": code}},
+                        "content": [{"type": "text", "text": message}]}
+            return {"structuredContent": {"direction": "outbound", "id": "corrected"}}
+
+        remote.call = call
+        async def reply(operation):
+            return await direct_reply(remote, bound, {"message_id": "parent", "body_text": operation},
+                                      path, lambda: None, call_identity=operation)
+
+        await reply("first")
+        if retryable:
+            assert journal.lookup(key)["state"] == "rejected"
+            await reply("corrected")
+            assert journal.lookup(key)["accepted_id"] == "corrected"
+            earlier = await send(remote, None, "example", bound, {"text": "Another reply"}, path, lambda: None)
+            assert "No new message" in earlier["content"][0]["text"]
+            assert len(calls) == 2
+        else:
+            with pytest.raises(RemoteToolError, match="pending"):
+                await reply("corrected")
+            assert len(calls) == 1
 
     asyncio.run(run())

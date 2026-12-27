@@ -62,3 +62,7 @@ and audience on retry. Do not follow a final send with a separate confirmation.
 A direct `inkbox_email_reply` to this message also counts as final. If the request
 was submitted but delivery is uncertain, the automatic reply is withheld.
 Use a separate send for progress updates or unrelated messages.
+
+If a reply is explicitly rejected for a recipient mismatch, correct the recipients
+and retry. If delivery is uncertain, reconcile the original call before sending
+anything else. An earlier accepted reply never sends a second body.

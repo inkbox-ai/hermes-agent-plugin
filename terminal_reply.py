@@ -58,7 +58,7 @@ def blocked(remote, bound, journal_path):
     except Exception:
         logging.getLogger(__name__).warning("Terminal reply receipt unavailable; automatic reply withheld")
         return True
-    return bool(receipt and (receipt["state"] == "accepted" or receipt["state"] == "pending" and receipt["submitted"]))
+    return bool(receipt and (receipt["state"] == "accepted" or receipt["state"] == "pending"))
 
 
 def current_email(bound, arguments):
@@ -73,20 +73,62 @@ def current_email(bound, arguments):
         return parent == bound["source_id"]
 
 
+def _email_rejected(result):
+    meta = result.get("_meta")
+    error = meta.get("inkbox/error") if isinstance(meta, dict) else None
+    code = error.get("code") if isinstance(error, dict) else None
+    if code == "forwarded_api_409":
+        # A different conflict can mean the original send is still in progress.
+        content = result.get("content")
+        return bool(isinstance(content, list) and content and isinstance(content[0], dict)
+                    and str(content[0].get("text", "")).startswith(
+                        "Forwarded API request conflicted with current state (upstream_status=409): "
+                        "Reply recipients do not match the selected message."))
+    return code in (
+        "invalid_arguments", "mailbox_not_assigned", "mailbox_inactive",
+        "forwarded_api_400", "forwarded_api_401", "forwarded_api_403",
+        "forwarded_api_404", "forwarded_api_422", "forwarded_api_429",
+    )
+
+
+async def _attempt(remote, journal, key, tool, arguments, digest, validate, **options):
+    operation = options["call_identity"]
+    reserved = False
+    prior = None
+
+    def submit():
+        nonlocal reserved, prior
+        validate()
+        prior = journal.lookup(key)
+        if journal.reserve(key, operation, digest)["state"] == "accepted":
+            raise RemoteToolError("An earlier reply was accepted. No new message was sent.")
+        reserved = True
+
+    # A pending reservation prevents automatic delivery even across a crash.
+    try:
+        result = await remote.call(
+            tool, arguments, before_execute=validate, before_submit=submit, **options
+        )
+    except BaseException:
+        if reserved:
+            journal.mark_submitted(key, operation)
+        raise
+    if reserved:
+        if (tool == "inkbox_email_reply" and result.get("isError") and _email_rejected(result)
+                and not (prior and prior["state"] == "pending")):
+            journal.reject(key, operation)
+        else:
+            journal.mark_submitted(key, operation)
+    return result
+
+
 async def direct_reply(remote, bound, arguments, path, validate, **options):
-    """Use the same final-reply receipt while retaining the native call's retry identity."""
     journal = remote.terminal_replies(journal_path=path)
     key = source_hash(bound)
     operation = options["call_identity"]
-
-    def submit():
-        validate()
-        digest = hashlib.sha256(json.dumps(arguments, sort_keys=True).encode()).hexdigest()
-        journal.reserve(key, operation, digest)
-        journal.mark_submitted(key, operation)
-
-    result = await remote.call(
-        "inkbox_email_reply", arguments, before_execute=validate, before_submit=submit, **options
+    digest = hashlib.sha256(json.dumps(arguments, sort_keys=True).encode()).hexdigest()
+    result = await _attempt(
+        remote, journal, key, "inkbox_email_reply", arguments, digest, validate, **options
     )
     receipt = result.get("structuredContent")
     if (not result.get("isError") and isinstance(receipt, dict)
@@ -115,7 +157,7 @@ async def send(remote, client, identity_handle, bound, arguments, journal_path, 
     prior = journal.lookup(identifier)
     if prior and prior["state"] == "accepted":
         return {
-            "content": [{"type": "text", "text": "The terminal reply was already accepted."}],
+            "content": [{"type": "text", "text": "An earlier reply was accepted. No new message was sent."}],
             "structuredContent": {"accepted_id": prior["accepted_id"]},
         }
     if bound["channel"] == "email":
@@ -148,53 +190,40 @@ async def send(remote, client, identity_handle, bound, arguments, journal_path, 
         tool = "inkbox_text_send"
     digest = hashlib.sha256(json.dumps([tool, payload], sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     validate()
-    journal.reserve(identifier, operation, digest)
     # Preserve existing receipt fingerprints; execution identity travels separately.
     payload.pop("idempotency_key")
-
-    def submit():
-        validate()
-        journal.mark_submitted(identifier, operation)
-
-    try:
-        result = await remote.call(
-            tool, payload, call_identity=operation, journal_path=journal_path, before_execute=validate, before_submit=submit
-        )
-        if result.get("isError"):
-            if not journal.lookup(identifier)["submitted"]:
-                journal.reject(identifier, operation)
-            return result
-        receipt = result.get("structuredContent")
-        if not isinstance(receipt, dict):
-            raise RemoteToolError("The reply outcome is unconfirmed; retain the original operation")
-        if bound["channel"] == "email":
-            accepted_id = receipt.get("id")
-            accepted = receipt.get("direction") == "outbound" and receipt.get("is_blocked") is not True
-            same = all(
-                {str(value).lower() for value in receipt.get(field) or []}
-                == {str(value).lower() for value in payload["approved_recipients"][bucket]}
-                for field, bucket in (("to_addresses", "to"), ("cc_addresses", "cc"))
-            )
-        else:
-            accepted_id = receipt.get("message_id")
-            accepted = receipt.get("delivery_status") in {"queued", "sent", "delivered"} and not receipt.get("error")
-            actual = receipt.get("recipients")
-            same = (
-                isinstance(actual, list)
-                and all(isinstance(value, str) for value in actual)
-                and set(actual) == set(payload["to"])
-            )
-        if not accepted or not isinstance(accepted_id, str) or not accepted_id:
-            raise RemoteToolError("The reply outcome is unconfirmed; retain the original operation")
-        if not same:
-            raise RemoteToolError("The reply receipt does not confirm the original destination")
-        journal.accept(identifier, operation, accepted_id)
+    result = await _attempt(
+        remote, journal, identifier, tool, payload, digest, validate,
+        call_identity=operation, journal_path=journal_path,
+    )
+    if result.get("isError"):
         return result
-    except BaseException:
-        current = journal.lookup(identifier)
-        if current and current["state"] == "pending" and not current["submitted"]:
-            journal.reject(identifier, operation)
-        raise
+    receipt = result.get("structuredContent")
+    if not isinstance(receipt, dict):
+        raise RemoteToolError("The reply outcome is unconfirmed; retain the original operation")
+    if bound["channel"] == "email":
+        accepted_id = receipt.get("id")
+        accepted = receipt.get("direction") == "outbound" and receipt.get("is_blocked") is not True
+        same = all(
+            {str(value).lower() for value in receipt.get(field) or []}
+            == {str(value).lower() for value in payload["approved_recipients"][bucket]}
+            for field, bucket in (("to_addresses", "to"), ("cc_addresses", "cc"))
+        )
+    else:
+        accepted_id = receipt.get("message_id")
+        accepted = receipt.get("delivery_status") in {"queued", "sent", "delivered"} and not receipt.get("error")
+        actual = receipt.get("recipients")
+        same = (
+            isinstance(actual, list)
+            and all(isinstance(value, str) for value in actual)
+            and set(actual) == set(payload["to"])
+        )
+    if not accepted or not isinstance(accepted_id, str) or not accepted_id:
+        raise RemoteToolError("The reply outcome is unconfirmed; retain the original operation")
+    if not same:
+        raise RemoteToolError("The reply receipt does not confirm the original destination")
+    journal.accept(identifier, operation, accepted_id)
+    return result
 
 
 def route_source(route):
@@ -226,4 +255,4 @@ def adapter_blocked(adapter, route):
     except Exception:
         logging.getLogger(__name__).warning("Terminal reply receipt unavailable; automatic reply withheld")
         return True
-    return bool(receipt and (receipt["state"] == "accepted" or receipt["state"] == "pending" and receipt["submitted"]))
+    return bool(receipt and (receipt["state"] == "accepted" or receipt["state"] == "pending"))
