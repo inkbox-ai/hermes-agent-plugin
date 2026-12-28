@@ -460,12 +460,21 @@ class NativeTurns(CompanionReceiver):
                 continue
             if row.get("blocked") or "submitting" in row.get("controls", {}).values():
                 return
-            from .hosted_conversation import ContextUnavailable, refresh_pending
+            from .hosted_conversation import ContextRetryable, ContextUnavailable, refresh_pending
             if not turn.get("native_admission"):
                 try:
                     moved = await refresh_pending(self.adapter, event)
-                except ContextUnavailable:
+                except ContextUnavailable as exc:
                     if turn["state"] == "pending":
+                        if isinstance(exc, ContextRetryable):
+                            failures = turn["context_failures"] = turn.get("context_failures", 0) + 1
+                            if failures < 3:
+                                delay = self.retry_delay * 2 ** (failures - 1)
+                                turn["admission_retry_at"] = time.time() + delay
+                                self._save(row)
+                                logger.warning("Conversation refresh failed, retrying in %g seconds (round %d/3)", delay, failures)
+                                return
+                            logger.error("Conversation refresh failed after %d rounds", failures)
                         turn.update(state="cancelled", fenced=True, error_code="native_dispatch_failed",
                                     rejected_unix_ms=int(time.time() * 1000))
                         self._save(row)

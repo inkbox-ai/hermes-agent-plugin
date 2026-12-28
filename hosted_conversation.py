@@ -119,6 +119,10 @@ class ContextUnavailable(RuntimeError):
     """The current source could not be authorized before model submission."""
 
 
+class ContextRetryable(ContextUnavailable):
+    """All attempts failed before a definitive response."""
+
+
 async def _refresh(adapter, reference, *, pending=False, provider_call=False):
     """Recheck the claimed source, including deliveries recovered after restart."""
     import aiohttp
@@ -141,6 +145,8 @@ async def _refresh(adapter, reference, *, pending=False, provider_call=False):
                     if response.status != 200:
                         break
                     envelope = await response.json()
+            except aiohttp.ContentTypeError:
+                break
             except (TimeoutError, aiohttp.ClientError):
                 continue
             except ValueError:
@@ -156,6 +162,9 @@ async def _refresh(adapter, reference, *, pending=False, provider_call=False):
             except (AttributeError, KeyError, TypeError, ValueError):
                 pass
             break
+        else:
+            if pending:
+                raise ContextRetryable("Conversation context temporarily unavailable")
     raise ContextUnavailable("Conversation context unavailable")
 
 

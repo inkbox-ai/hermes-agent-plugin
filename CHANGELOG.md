@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.51 (unreleased)
+
+- Retry queued messages when conversation history is temporarily unavailable, before sending them to Hermes.
+
 ## 0.2.50 (unreleased)
 
 - Choose sender-only delivery for final email replies with `inkbox_reply_current`. The default remains reply-all.

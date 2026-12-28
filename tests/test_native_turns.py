@@ -649,3 +649,61 @@ def test_parked_profile_recovers_after_three_refusals(factory, tmp_path):
         assert next(iter(value.queue.rows.values()))["turns"][0]["state"] == "done"
         await value.queue.close()
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("outcome", ["recover", "exhaust", "denied"])
+def test_pending_context_retry_is_bounded_and_ordered(factory, tmp_path, monkeypatch, outcome):
+    from inkbox_plugin import hosted_conversation as hosted
+
+    async def run():
+        value = await harness(factory, tmp_path)
+        attempts = []
+
+        async def refresh(adapter, event):
+            attempts.append(event.message_id)
+            if event.message_id == uid(1):
+                if outcome == "denied":
+                    raise hosted.ContextUnavailable()
+                if outcome == "exhaust" or len(attempts) < 3:
+                    raise hosted.ContextRetryable()
+            return False
+
+        monkeypatch.setattr(hosted, "refresh_pending", refresh)
+        await value.queue.accept(receipt(1, media=True))
+        await value.queue.accept(receipt(2))
+        await settle(value.queue)
+        first, second = next(iter(value.queue.rows.values()))["turns"]
+        assert attempts == [uid(1)] * (1 if outcome == "denied" else 3) + [uid(2)]
+        assert [event.message_id for event in value.inputs] == ([uid(1), uid(2)] if outcome == "recover" else [uid(2)])
+        assert second["state"] == "done"
+        if outcome != "recover":
+            assert first["state"] == "cancelled" and first["fenced"]
+        await value.queue.close()
+    asyncio.run(run())
+
+
+def test_context_retry_budget_survives_restart(factory, tmp_path, monkeypatch):
+    from inkbox_plugin import hosted_conversation as hosted
+
+    async def run():
+        value = await harness(factory, tmp_path)
+        value.queue.retry_delay = .3
+        failed = asyncio.Event()
+        attempts = []
+
+        async def refresh(adapter, event):
+            attempts.append(event.message_id)
+            failed.set()
+            raise hosted.ContextRetryable()
+
+        monkeypatch.setattr(hosted, "refresh_pending", refresh)
+        await value.queue.accept(receipt(1, media=True))
+        await asyncio.wait_for(failed.wait(), 1)
+        await value.queue.close()
+        recovered = await harness(factory, tmp_path)
+        await asyncio.sleep(.02)
+        assert len(attempts) == 1
+        await settle(recovered.queue)
+        assert len(attempts) == 3 and not recovered.inputs
+        await recovered.queue.close()
+    asyncio.run(run())
