@@ -429,6 +429,15 @@ def test_refresh_rechecks_the_whole_binding_and_never_follows_redirects(monkeypa
         responses.extend([(503, None)] * 4)
         with pytest.raises(hosted.ContextRetryable):
             await hosted._refresh(adapter, reference, pending=True)
+        responses.extend([(404, None)] * 2)
+        with pytest.raises(hosted.ContextUnavailable) as missing:
+            await hosted._refresh(adapter, reference, pending=True)
+        assert not isinstance(missing.value, hosted.ContextRetryable)
+        assert not responses
+        responses.append((503, None))
+        with pytest.raises(hosted.ContextRetryable):
+            await hosted._refresh(adapter, reference, pending=True, final_attempt=True)
+        assert not responses
         for response in ((410, None), (200, None), (200, invalid)):
             responses.extend([(503, None), response])
             with pytest.raises(hosted.ContextUnavailable) as error:

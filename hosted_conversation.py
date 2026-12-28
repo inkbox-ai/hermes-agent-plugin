@@ -123,7 +123,7 @@ class ContextRetryable(ContextUnavailable):
     """All attempts failed before a definitive response."""
 
 
-async def _refresh(adapter, reference, *, pending=False, provider_call=False):
+async def _refresh(adapter, reference, *, pending=False, provider_call=False, final_attempt=False):
     """Recheck the claimed source, including deliveries recovered after restart."""
     import aiohttp
 
@@ -134,12 +134,15 @@ async def _refresh(adapter, reference, *, pending=False, provider_call=False):
     # admission retry schedule.
     timeout = aiohttp.ClientTimeout(total=4 if provider_call else 20)
     async with aiohttp.ClientSession(timeout=timeout) as client:
-        for delay in ((0, .25) if provider_call else (0, 1, 5, 15)):
+        delays = (0, .25) if provider_call else (0, 1, 5, 15)
+        for delay in ((0,) if final_attempt else delays):
             if delay:
                 await asyncio.sleep(delay)
             try:
                 async with client.post(adapter._base_url.rstrip("/") + path, json=request,
                                        headers={"X-API-Key": adapter._api_key}, allow_redirects=False) as response:
+                    if pending and response.status == 404 and (delay or final_attempt):
+                        break
                     if response.status in {404, 408, 429} or response.status >= 500:
                         continue
                     if response.status != 200:
@@ -227,7 +230,7 @@ def scope_thread(event):
         event.source.thread_id = _thread_id(_reference(bundle))
 
 
-async def refresh_pending(adapter, event):
+async def refresh_pending(adapter, event, *, final_attempt=False):
     """Move only unadmitted work. The original reply address stays immutable."""
     stored = (event.metadata or {}).get(_HISTORY)
     if not stored or not event.metadata.get("inkbox_prepared"):
@@ -235,7 +238,7 @@ async def refresh_pending(adapter, event):
     reference = _reference(stored)
     if event.source.thread_id != _thread_id(reference):
         raise ContextUnavailable("Conversation session changed")
-    bundle = await _refresh(adapter, reference, pending=True)
+    bundle = await _refresh(adapter, reference, pending=True, final_attempt=final_attempt)
     if bundle["scope_revision"] == reference["scope_revision"]:
         return False
     event.metadata[_HISTORY] = _reference(bundle)

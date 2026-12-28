@@ -259,6 +259,7 @@ class NativeTurns(CompanionReceiver):
                         if pending["state"] == "pending" and self._same_control_scope(route, pending["route"]):
                             pending.update(state="cancelled", fenced=True)
                     self._checkpoint_control(event, row, source_id, control_turn, source_id)
+                    self.changed.setdefault(key, asyncio.Event()).set()
                     for pending in row["turns"]:
                         if pending["state"] == "cancelled":
                             self._release_context(row, pending)
@@ -438,7 +439,12 @@ class NativeTurns(CompanionReceiver):
             # context or taking an active turn slot.
             retry_at = turn.get("admission_retry_at", 0)
             if retry_at > time.time():
-                await asyncio.sleep(min(60, retry_at - time.time()))
+                signal = self.changed.setdefault(row["key"], asyncio.Event())
+                signal.clear()
+                try:
+                    await asyncio.wait_for(signal.wait(), min(60, retry_at - time.time()))
+                except TimeoutError:
+                    pass
                 return
             turn.pop("admission_retry_at", None)
             await self._batch(row, turn)
@@ -463,18 +469,16 @@ class NativeTurns(CompanionReceiver):
             from .hosted_conversation import ContextRetryable, ContextUnavailable, refresh_pending
             if not turn.get("native_admission"):
                 try:
-                    moved = await refresh_pending(self.adapter, event)
+                    moved = await refresh_pending(self.adapter, event, final_attempt=bool(turn.get("context_failures")))
                 except ContextUnavailable as exc:
                     if turn["state"] == "pending":
                         if isinstance(exc, ContextRetryable):
-                            failures = turn["context_failures"] = turn.get("context_failures", 0) + 1
-                            if failures < 3:
-                                delay = self.retry_delay * 2 ** (failures - 1)
-                                turn["admission_retry_at"] = time.time() + delay
+                            if not turn.get("context_failures"):
+                                turn.update(context_failures=1, admission_retry_at=time.time() + self.retry_delay)
                                 self._save(row)
-                                logger.warning("Conversation refresh failed, retrying in %g seconds (round %d/3)", delay, failures)
+                                logger.warning("Conversation refresh failed, one final attempt in %g seconds", self.retry_delay)
                                 return
-                            logger.error("Conversation refresh failed after %d rounds", failures)
+                            logger.error("Final conversation refresh failed")
                         turn.update(state="cancelled", fenced=True, error_code="native_dispatch_failed",
                                     rejected_unix_ms=int(time.time() * 1000))
                         self._save(row)
