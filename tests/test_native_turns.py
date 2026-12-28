@@ -738,3 +738,29 @@ def test_stop_interrupts_context_backoff(factory, tmp_path, monkeypatch):
             await asyncio.sleep(.01)
 
     asyncio.run(run())
+
+
+def test_successful_context_refresh_resets_budget_before_admission_retry(factory, tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from inkbox_plugin import hosted_conversation as hosted
+
+    async def run():
+        value = await harness(factory, tmp_path)
+        refresh = AsyncMock(side_effect=[hosted.ContextRetryable(), False, hosted.ContextRetryable(), False])
+        monkeypatch.setattr(hosted, "refresh_pending", refresh)
+        handle = value.adapter.handle_message
+
+        async def refuse_once(event):
+            value.adapter.handle_message = handle
+            raise TimeoutError
+
+        value.adapter.handle_message = refuse_once
+        try:
+            await value.queue.accept(receipt(1, media=True))
+            await settle(value.queue)
+            assert [call.kwargs["final_attempt"] for call in refresh.await_args_list] == [False, True, False, True]
+            assert [event.message_id for event in value.inputs] == [uid(1)]
+        finally:
+            await value.queue.close()
+
+    asyncio.run(run())

@@ -484,6 +484,7 @@ class NativeTurns(CompanionReceiver):
                         self._save(row)
                         self._release_context(row, turn)
                     continue
+                turn.pop("context_failures", None)
                 if moved and turn["state"] == "pending":
                     turn["event"]["source"]["thread_id"] = event.source.thread_id
                     turn["event"]["metadata"] = copy.deepcopy(event.metadata)

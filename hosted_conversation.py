@@ -135,13 +135,15 @@ async def _refresh(adapter, reference, *, pending=False, provider_call=False, fi
     timeout = aiohttp.ClientTimeout(total=4 if provider_call else 20)
     async with aiohttp.ClientSession(timeout=timeout) as client:
         delays = (0, .25) if provider_call else (0, 1, 5, 15)
-        for delay in ((0,) if final_attempt else delays):
+        if final_attempt:
+            delays = (0,)
+        for attempt, delay in enumerate(delays, 1):
             if delay:
                 await asyncio.sleep(delay)
             try:
                 async with client.post(adapter._base_url.rstrip("/") + path, json=request,
                                        headers={"X-API-Key": adapter._api_key}, allow_redirects=False) as response:
-                    if pending and response.status == 404 and (delay or final_attempt):
+                    if pending and response.status == 404 and attempt == len(delays):
                         break
                     if response.status in {404, 408, 429} or response.status >= 500:
                         continue

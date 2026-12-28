@@ -429,7 +429,9 @@ def test_refresh_rechecks_the_whole_binding_and_never_follows_redirects(monkeypa
         responses.extend([(503, None)] * 4)
         with pytest.raises(hosted.ContextRetryable):
             await hosted._refresh(adapter, reference, pending=True)
-        responses.extend([(404, None)] * 2)
+        responses.extend([(503, None), (404, None), (404, None), (200, changed)])
+        assert await hosted._refresh(adapter, reference, pending=True) == changed["hosted_delivery"]["conversation"]
+        responses.extend([(404, None)] * 4)
         with pytest.raises(hosted.ContextUnavailable) as missing:
             await hosted._refresh(adapter, reference, pending=True)
         assert not isinstance(missing.value, hosted.ContextRetryable)
