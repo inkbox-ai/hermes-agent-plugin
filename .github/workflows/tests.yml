@@ -50,7 +50,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: inkbox-ai/inkbox
-          ref: 46bd14fa6cfce30936068155d9374709b941d713
+          ref: f211c0c9cb90100f814d0fc91de9a7a34c433af9
           path: .conversation-sdk
           persist-credentials: false
 
@@ -72,7 +72,7 @@ jobs:
       - name: Install compatible WhatsApp SDK and test dependencies
         run: |
           uv venv --python 3.12
-          uv pip install 'inkbox==0.7.63' 'aiohttp>=3.9' 'segno>=1.5' 'pytest>=8'
+          uv pip install 'inkbox==0.7.67' 'aiohttp>=3.9' 'segno>=1.5' 'pytest>=8'
       - name: Verify group contracts and native delivery lifecycle
         run: .venv/bin/python -m pytest -q tests/test_whatsapp_groups.py tests/test_whatsapp_companion_parity.py tests/test_whatsapp.py tests/test_companion.py
 
@@ -131,7 +131,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: inkbox-ai/inkbox
-          ref: 46bd14fa6cfce30936068155d9374709b941d713
+          ref: f211c0c9cb90100f814d0fc91de9a7a34c433af9
           path: .conversation-sdk
           persist-credentials: false
 
