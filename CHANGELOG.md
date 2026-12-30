@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.52 (unreleased)
+
+Require Inkbox SDK 0.7.67 for consistent SMS consent errors and model selection.
+
 ## 0.2.51 (unreleased)
 
 - Keep the requester for scheduled email replies. If an SMS recipient has opted out or has not opted in, report the refusal without retrying or waking the agent again. This also applies to self-hosted agents. A later opt-in allows new messages without replaying the refused reply.
