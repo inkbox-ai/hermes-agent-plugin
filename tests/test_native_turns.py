@@ -546,8 +546,8 @@ def test_managed_receipt_waits_for_its_queued_turn(factory, tmp_path, monkeypatc
         try:
             msg = receipt(1)
             msg.metadata["inkbox_history"] = {"scope_revision": "scope"}
-            async def refresh(adapter, reference, *, pending):
-                assert pending
+            async def refresh(adapter, reference, *, pending, final_attempt):
+                assert pending and not final_attempt
                 return {**reference, "scope_revision": "rotated", "facts": ["private"]}
             monkeypatch.setattr(hosted_conversation, "_refresh", refresh)
             monkeypatch.setattr(hosted_conversation, "_thread_id", lambda reference: reference["scope_revision"])
@@ -648,4 +648,119 @@ def test_parked_profile_recovers_after_three_refusals(factory, tmp_path):
         assert attempts == 4 and len(value.inputs) == 1
         assert next(iter(value.queue.rows.values()))["turns"][0]["state"] == "done"
         await value.queue.close()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("outcome", ["recover", "exhaust", "denied"])
+def test_pending_context_retry_is_bounded_and_ordered(factory, tmp_path, monkeypatch, outcome):
+    from inkbox_plugin import hosted_conversation as hosted
+
+    async def run():
+        value = await harness(factory, tmp_path)
+        attempts = []
+
+        async def refresh(adapter, event, *, final_attempt):
+            attempts.append(event.message_id)
+            if event.message_id == uid(1):
+                assert final_attempt == (len(attempts) == 2)
+                if outcome == "denied":
+                    raise hosted.ContextUnavailable()
+                if outcome == "exhaust" or len(attempts) < 2:
+                    raise hosted.ContextRetryable()
+            return False
+
+        monkeypatch.setattr(hosted, "refresh_pending", refresh)
+        await value.queue.accept(receipt(1, media=True))
+        await value.queue.accept(receipt(2))
+        await settle(value.queue)
+        first, second = next(iter(value.queue.rows.values()))["turns"]
+        assert attempts == [uid(1)] * (1 if outcome == "denied" else 2) + [uid(2)]
+        assert [event.message_id for event in value.inputs] == ([uid(1), uid(2)] if outcome == "recover" else [uid(2)])
+        assert second["state"] == "done"
+        if outcome != "recover":
+            assert first["state"] == "cancelled" and first["fenced"]
+        await value.queue.close()
+    asyncio.run(run())
+
+
+def test_context_retry_budget_survives_restart(factory, tmp_path, monkeypatch):
+    from inkbox_plugin import hosted_conversation as hosted
+
+    async def run():
+        value = await harness(factory, tmp_path)
+        value.queue.retry_delay = .3
+        failed = asyncio.Event()
+        attempts = []
+
+        async def refresh(adapter, event, *, final_attempt):
+            attempts.append(event.message_id)
+            failed.set()
+            raise hosted.ContextRetryable()
+
+        monkeypatch.setattr(hosted, "refresh_pending", refresh)
+        await value.queue.accept(receipt(1, media=True))
+        await asyncio.wait_for(failed.wait(), 1)
+        await value.queue.close()
+        recovered = await harness(factory, tmp_path)
+        await asyncio.sleep(.02)
+        assert len(attempts) == 1
+        await settle(recovered.queue)
+        assert len(attempts) == 2 and not recovered.inputs
+        await recovered.queue.close()
+    asyncio.run(run())
+
+
+def test_stop_interrupts_context_backoff(factory, tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from inkbox_plugin import hosted_conversation as hosted
+
+    async def run():
+        value = await harness(factory, tmp_path)
+        value.queue.retry_delay = 60
+        value.queue._forward_control = AsyncMock()
+        refresh = AsyncMock(side_effect=[hosted.ContextRetryable(), False])
+        monkeypatch.setattr(hosted, "refresh_pending", refresh)
+        try:
+            await value.queue.accept(receipt(1, media=True))
+            await asyncio.wait_for(wait_for_retry(value.queue), 1)
+            stop = receipt(2)
+            stop.metadata["inkbox_reply_route"]["raw_text"] = stop.text = "/stop"
+            await value.queue.accept(stop)
+            await value.queue.accept(receipt(3, media=True))
+            await asyncio.wait_for(settle(value.queue), 1)
+            assert [event.message_id for event in value.inputs] == [uid(3)]
+            assert refresh.await_count == 2
+        finally:
+            await value.queue.close()
+
+    async def wait_for_retry(queue):
+        while not next(iter(queue.rows.values()))["turns"][0].get("admission_retry_at"):
+            await asyncio.sleep(.01)
+
+    asyncio.run(run())
+
+
+def test_successful_context_refresh_resets_budget_before_admission_retry(factory, tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from inkbox_plugin import hosted_conversation as hosted
+
+    async def run():
+        value = await harness(factory, tmp_path)
+        refresh = AsyncMock(side_effect=[hosted.ContextRetryable(), False, hosted.ContextRetryable(), False])
+        monkeypatch.setattr(hosted, "refresh_pending", refresh)
+        handle = value.adapter.handle_message
+
+        async def refuse_once(event):
+            value.adapter.handle_message = handle
+            raise TimeoutError
+
+        value.adapter.handle_message = refuse_once
+        try:
+            await value.queue.accept(receipt(1, media=True))
+            await settle(value.queue)
+            assert [call.kwargs["final_attempt"] for call in refresh.await_args_list] == [False, True, False, True]
+            assert [event.message_id for event in value.inputs] == [uid(1)]
+        finally:
+            await value.queue.close()
+
     asyncio.run(run())

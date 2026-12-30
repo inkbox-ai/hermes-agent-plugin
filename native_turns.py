@@ -259,6 +259,7 @@ class NativeTurns(CompanionReceiver):
                         if pending["state"] == "pending" and self._same_control_scope(route, pending["route"]):
                             pending.update(state="cancelled", fenced=True)
                     self._checkpoint_control(event, row, source_id, control_turn, source_id)
+                    self.changed.setdefault(key, asyncio.Event()).set()
                     for pending in row["turns"]:
                         if pending["state"] == "cancelled":
                             self._release_context(row, pending)
@@ -438,7 +439,12 @@ class NativeTurns(CompanionReceiver):
             # context or taking an active turn slot.
             retry_at = turn.get("admission_retry_at", 0)
             if retry_at > time.time():
-                await asyncio.sleep(min(60, retry_at - time.time()))
+                signal = self.changed.setdefault(row["key"], asyncio.Event())
+                signal.clear()
+                try:
+                    await asyncio.wait_for(signal.wait(), min(60, retry_at - time.time()))
+                except TimeoutError:
+                    pass
                 return
             turn.pop("admission_retry_at", None)
             await self._batch(row, turn)
@@ -460,17 +466,25 @@ class NativeTurns(CompanionReceiver):
                 continue
             if row.get("blocked") or "submitting" in row.get("controls", {}).values():
                 return
-            from .hosted_conversation import ContextUnavailable, refresh_pending
+            from .hosted_conversation import ContextRetryable, ContextUnavailable, refresh_pending
             if not turn.get("native_admission"):
                 try:
-                    moved = await refresh_pending(self.adapter, event)
-                except ContextUnavailable:
+                    moved = await refresh_pending(self.adapter, event, final_attempt=bool(turn.get("context_failures")))
+                except ContextUnavailable as exc:
                     if turn["state"] == "pending":
+                        if isinstance(exc, ContextRetryable):
+                            if not turn.get("context_failures"):
+                                turn.update(context_failures=1, admission_retry_at=time.time() + self.retry_delay)
+                                self._save(row)
+                                logger.warning("Conversation refresh failed, one final attempt in %g seconds", self.retry_delay)
+                                return
+                            logger.error("Final conversation refresh failed")
                         turn.update(state="cancelled", fenced=True, error_code="native_dispatch_failed",
                                     rejected_unix_ms=int(time.time() * 1000))
                         self._save(row)
                         self._release_context(row, turn)
                     continue
+                turn.pop("context_failures", None)
                 if moved and turn["state"] == "pending":
                     turn["event"]["source"]["thread_id"] = event.source.thread_id
                     turn["event"]["metadata"] = copy.deepcopy(event.metadata)

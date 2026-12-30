@@ -393,3 +393,89 @@ def test_enqueued_turn_reports_host_admission_to_its_delivery():
             outcomes[message_id] = work.admitted
         assert outcomes == {'accepted': True, 'refused': False}
     asyncio.run(scenario())
+
+
+def test_sms_consent_is_settled_without_retry_or_health_failure(tmp_path, monkeypatch):
+    from inkbox_plugin.managed_inbox import FAILURE_CODES
+    from inkbox_plugin.adapter import _sms_send_failure
+    from inkbox_plugin.native_envelope import complete, delivery_callback, _wait_for_delivery
+    from inkbox_plugin.managed_lifecycle import status
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+    async def scenario():
+        calls = []
+
+        async def turn():
+            event = SimpleNamespace(_inkbox_producer_execution=True, metadata={},
+                                    _inkbox_conversation_finished=asyncio.get_running_loop().create_future())
+            error = Exception("synthetic refusal")
+            error.status_code = 403
+            error.detail = {"detail": {"error": "recipient_not_opted_in"}}
+            refusal = _sms_send_failure(error, to_number="+15555550101")
+            delivery_callback(event, calls.append)(refusal)
+            await complete(adapter, event, "failure")
+            await _wait_for_delivery(event, event._inkbox_conversation_finished)
+
+        async def route(*_):
+            spawn(turn())
+            return web.Response(status=200)
+
+        async def done(*_):
+            pass
+
+        adapter = SimpleNamespace(_base_url="https://api.example.test", _identity_id="example",
+                                  _route_inkbox_event=route, is_connected=True, on_processing_complete=done)
+        activation = str(uuid4())
+        receiver = adapter._managed_receiver = ManagedIngress(adapter, activation)
+        try:
+            value = envelope(activation)
+            value["event_type"] = "text.received"
+            receiver.inbox.accept(value)
+            receiver.start()
+            for _ in range(20):
+                await asyncio.sleep(0)
+            assert len(calls) == 1 and calls[0].raw_response["inkbox_no_retry"]
+            assert receiver.inbox.accept(value)["state"] == "unknown"
+            assert receiver.inbox.claim() is None
+            supported = "recipient_not_opted_in" in FAILURE_CODES
+            assert receiver.inbox.summary()["unsettled"] == (0 if supported else 1)
+            assert "last_delivery_failure" not in status(adapter)
+            code, = receiver.inbox.db.execute("SELECT failure_code FROM deliveries").fetchone()
+            assert code == ("recipient_not_opted_in" if supported else None)
+        finally:
+            await receiver.close()
+    asyncio.run(scenario())
+
+
+def test_sms_consent_does_not_mask_mixed_delivery_or_interruption(monkeypatch):
+    from unittest.mock import AsyncMock
+    import pytest
+    from inkbox_plugin import native_envelope
+    from inkbox_plugin.managed_work import DeliveryFailed
+
+    async def scenario():
+        adapter = SimpleNamespace(on_processing_complete=AsyncMock())
+        refusal = SimpleNamespace(success=False, raw_response={
+            "platform": "inkbox", "mode": "sms", "status_code": 403,
+            "inkbox_no_retry": True, "error_code": "recipient_opted_out",
+        })
+        for case in ("mixed", "interrupted", "model", "context"):
+            finished = asyncio.get_running_loop().create_future()
+            event = SimpleNamespace(_inkbox_producer_execution=True, _inkbox_conversation_finished=finished,
+                                    metadata={"inkbox_interrupted": case == "interrupted"},
+                                    _inkbox_context_unavailable=case == "context")
+            record = native_envelope.delivery_callback(event, lambda result: None)
+            record(refusal)
+            if case == "mixed":
+                record(SimpleNamespace(success=False))
+            monkeypatch.setattr(native_envelope, "_model_failure",
+                                lambda *_args, cause=case: "model_auth_failed" if cause == "model" else None)
+            await native_envelope.complete(adapter, event, "failure")
+            if case == "context":
+                with pytest.raises(DeliveryFailed, match="native_dispatch_failed"):
+                    await native_envelope._wait_for_delivery(event, finished)
+            else:
+                with pytest.raises(RuntimeError, match="Conversation turn did not complete"):
+                    await native_envelope._wait_for_delivery(event, finished)
+    asyncio.run(scenario())

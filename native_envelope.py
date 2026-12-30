@@ -377,12 +377,22 @@ async def dispatch(adapter, event):
             event.metadata, event.raw_message = original_metadata, original_raw
     if finished is not None:
         event._gateway_accepted = True
-        if not await finished:
-            actual = getattr(event, "_inkbox_execution_event", event)
-            if getattr(actual, "_inkbox_context_unavailable", False):
-                from .managed_work import DeliveryFailed
-                raise DeliveryFailed("native_dispatch_failed")
-            raise RuntimeError("Conversation turn did not complete")
+        await _wait_for_delivery(event, finished)
+
+
+async def _wait_for_delivery(event, finished):
+    from .managed_work import DeliveryFailed
+
+    if await finished:
+        return
+    actual = getattr(event, "_inkbox_execution_event", event)
+    if getattr(actual, "_inkbox_context_unavailable", False):
+        raise DeliveryFailed("native_dispatch_failed")
+    if refusal := getattr(actual, "_inkbox_sms_refusal", None):
+        from .managed_inbox import FAILURE_CODES
+        if refusal in FAILURE_CODES:  # Older inboxes cannot safely settle this outcome.
+            raise DeliveryFailed(refusal)
+    raise RuntimeError("Conversation turn did not complete")
 
 
 def _ledger_row(authority, event, record):
@@ -592,7 +602,13 @@ async def complete(adapter, event, outcome):
     completed = False
     try:
         await adapter.on_processing_complete(event, outcome)
-        completed = str(getattr(outcome, "value", outcome)).lower() == "success"
+        verdict = str(getattr(outcome, "value", outcome)).lower()
+        completed = verdict == "success"
+        # A mixed delivery, model failure or interruption must never be
+        # reclassified as a simple refusal of a single final SMS.
+        if (verdict == "failure" and not event._inkbox_failure_code
+                and getattr(event, "_inkbox_delivery_results", None) == [False]):
+            event._inkbox_sms_refusal = getattr(event, "_inkbox_sms_rejection", None)
     finally:
         if finished is not None and not finished.done():
             finished.set_result(completed and not getattr(event, "_inkbox_context_unavailable", False))
@@ -715,5 +731,10 @@ def delivery_callback(event, callback):
             if results is None:
                 results = event._inkbox_delivery_results = []
             results.append(bool(getattr(result, "success", False)))
+            raw = getattr(result, "raw_response", None)
+            if (isinstance(raw, dict) and raw.get("platform") == "inkbox" and raw.get("mode") == "sms"
+                    and raw.get("status_code") == 403 and raw.get("inkbox_no_retry") is True
+                    and raw.get("error_code") in ("recipient_not_opted_in", "recipient_opted_out")):
+                event._inkbox_sms_rejection = raw["error_code"]
         callback(result)
     return record
