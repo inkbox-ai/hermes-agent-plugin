@@ -248,12 +248,13 @@ def journal_path(chat_id):
     )
 
 
-def adapter_blocked(adapter, route):
+def adapter_reply_status(adapter, route) -> tuple[bool, str | None]:
+    """Return whether to withhold automatic text and any confirmed delivery ID."""
     from inkbox.remote_mcp import TerminalReplyJournal
 
     bound = route_source(route)
     if not bound or not getattr(adapter, "_identity_id", None):
-        return False
+        return False, None
     path = journal_path(route["chat_id"])
     scope = json.dumps([
         (adapter._base_url or "https://inkbox.ai").rstrip("/") + "/mcp", adapter._identity_id,
@@ -262,5 +263,10 @@ def adapter_blocked(adapter, route):
         receipt = TerminalReplyJournal(path, scope).lookup(source_hash(bound))
     except Exception:
         logging.getLogger(__name__).warning("Terminal reply receipt unavailable; automatic reply withheld")
-        return True
-    return bool(receipt and (receipt["state"] != "rejected" or receipt["operation_id"].partition(":retry:")[0].endswith(":sender")))
+        return True, None
+    if not receipt:
+        return False, None
+    if receipt["state"] == "accepted":
+        return True, receipt.get("accepted_id")
+    sender_only = receipt["operation_id"].partition(":retry:")[0].endswith(":sender")
+    return receipt["state"] != "rejected" or sender_only, None

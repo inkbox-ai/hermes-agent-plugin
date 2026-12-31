@@ -1613,7 +1613,9 @@ _TOOL_PROGRESS_GLYPHS: Tuple[str, ...] = (
 _TOOL_PROGRESS_TAIL_RE = re.compile(
     r"\s+[A-Za-z_][A-Za-z0-9_.-]*(?:\s*\(|\s*:|\.{3})(?:\s|$)",
 )
-_LEGACY_VISION_PROGRESS_RE = re.compile(r"^👁️?\s+Looking at the image\b")
+_UNTAGGED_PROGRESS_RE = re.compile(
+    r"^👁️?\s+Looking at the image\b|^⏰\s+Scheduling (?:create|list|update|pause|resume|remove|run)\s*\Z"
+)
 _SLACK_PROGRESS_LABELS = (
     (r"🔀\s+Delegating\b", "Delegating work"),
     (r"📄\s+Reading\b", "Reading information"),
@@ -1757,7 +1759,7 @@ def _is_hermes_admin_notice(
         if metadata.get("is_approval_prompt") is True:
             return False
     head = (content or "").lstrip().lstrip(chr(0xFEFF))
-    if _LEGACY_VISION_PROGRESS_RE.match(head) or head.startswith(_ADMIN_NOTICE_PREFIXES):
+    if _UNTAGGED_PROGRESS_RE.match(head) or head.startswith(_ADMIN_NOTICE_PREFIXES):
         return True
     for glyph in _TOOL_PROGRESS_GLYPHS:
         if head.startswith(glyph) and _TOOL_PROGRESS_TAIL_RE.match(head[len(glyph):]):
@@ -2326,16 +2328,21 @@ class InkboxAdapter(BasePlatformAdapter):
         # Only the host's final-delivery boundary can bypass narration filters;
         # externally supplied notify metadata is not equivalent authority.
         from .native_envelope import delivery_scope, delivery_callback
+        record = None
         if "record_delivery" in kwargs:
-            kwargs["record_delivery"] = delivery_callback(event, kwargs["record_delivery"])
+            record = kwargs["record_delivery"] = delivery_callback(event, kwargs["record_delivery"])
         elif len(args) >= 6:
-            args = (*args[:5], delivery_callback(event, args[5]), *args[6:])
+            record = delivery_callback(event, args[5])
+            args = (*args[:5], record, *args[6:])
         token = _host_final_reply.set((str(event.source.chat_id), str(event.message_id)))
         try:
             async with delivery_scope(self, event):
-                from .terminal_reply import adapter_blocked
+                from .terminal_reply import adapter_reply_status
                 route = (getattr(event, "metadata", None) or {}).get("inkbox_reply_route") or {}
-                if adapter_blocked(self, route):
+                withheld, accepted_id = adapter_reply_status(self, route)
+                if withheld:
+                    if accepted_id and record:
+                        record(SendResult(success=True, message_id=accepted_id))
                     return
                 return await super()._send_final_text(event, *args, **kwargs)
         finally:
@@ -3757,8 +3764,8 @@ class InkboxAdapter(BasePlatformAdapter):
         if _is_hermes_admin_notice(content, metadata):
             route, turn = self._slack_progress_context(chat_id, metadata, reply_to)
             explicit_notice = str((metadata or {}).get("notice_type") or "").strip().lower() in _ADMIN_NOTICE_METADATA_TYPES
-            legacy_vision = _LEGACY_VISION_PROGRESS_RE.match((content or "").lstrip().lstrip(chr(0xFEFF)))
-            if not ((route is not None or legacy_vision) and not explicit_notice and (
+            untagged_progress = _UNTAGGED_PROGRESS_RE.match((content or "").lstrip().lstrip(chr(0xFEFF)))
+            if not ((route is not None or untagged_progress) and not explicit_notice and (
                     self._matches_checkpointed_reply(turn, content) or self._is_host_final_reply(chat_id, turn))):
                 logger.debug(
                     "[Inkbox] Suppressed admin notice for chat %s: %s…",

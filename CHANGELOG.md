@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.53 (unreleased)
+
+- Count a confirmed email or SMS reply as delivered when Hermes skips the automatic response.
+- Keep scheduling progress out of conversations while preserving final replies.
+
 ## 0.2.52 (unreleased)
 
 Require Inkbox SDK 0.7.67 for consistent SMS consent errors and model selection.
