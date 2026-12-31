@@ -53,8 +53,9 @@ async def send(adapter, destination, content, metadata):
         dispatch = identity.send_text if mode == "sms" else identity.send_imessage
         message = await asyncio.to_thread(dispatch, conversation_id=conversation, text=content,
                                           idempotency_key="hermes-schedule:" + key)
+        status = message.delivery_status if mode == "sms" else message.status
         if (not message.id or str(message.conversation_id) != conversation
-                or getattr(message, "status", None) in ("failed", "rejected", "blocked")):
+                or status not in {"registered", "pending", "queued", "accepted", "sent", "delivered"}):
             return reject()
         return SendResult(success=True, message_id=str(message.id))
     except Exception:

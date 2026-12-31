@@ -18,7 +18,7 @@ def test_text_reminder_after_restart(mode):
     deliver = schedule_hook.modify(owner, "key", "call", {"deliver": "origin"})["args"]["deliver"]
     assert deliver == schedule_hook.modify(owner, "key", "call", {})["args"]["deliver"]
     chat = deliver.removeprefix("inkbox:")
-    send = Mock(return_value=NS(id="out", conversation_id=cid))
+    send = Mock(return_value=NS(id="out", conversation_id=cid, status="queued", delivery_status="queued"))
     identity = NS(id="agent", **{"send_text" if mode == "sms" else "send_imessage": send})
     adapter = object.__new__(InkboxAdapter)
     adapter._reply_identity = identity
@@ -31,6 +31,9 @@ def test_text_reminder_after_restart(mode):
     assert a == b and b != c and a.kwargs["conversation_id"] == cid
     assert "error" in asyncio.run(send_inkbox_direct({}, chat, "Reminder"))
     assert not asyncio.run(adapter.send("contact", "Reminder", metadata={"job_id": "job", "thread_id": "inkbox-old"})).success
+    send.return_value.status = "declined"
+    send.return_value.delivery_status = "sending_failed"
+    assert not asyncio.run(adapter.send(chat, "Reminder", metadata=meta)).success
     route.clear()
     route["mode"] = mode
     assert schedule_hook.modify(owner, "key", "call", {})["action"] == "block"
