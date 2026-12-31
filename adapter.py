@@ -1614,7 +1614,7 @@ _TOOL_PROGRESS_TAIL_RE = re.compile(
     r"\s+[A-Za-z_][A-Za-z0-9_.-]*(?:\s*\(|\s*:|\.{3})(?:\s|$)",
 )
 _UNTAGGED_PROGRESS_RE = re.compile(
-    r"^👁️?\s+Looking at the image\b|^⏰\s+Scheduling (?:create|list|update|pause|resume|remove|run)\s*\Z"
+    r"^👁️?\s+Looking at the image\b|^⏰\s+Scheduling (?:create|list|update|pause|resume|remove|run)(?:\s+\(×[0-9]+\))?\s*\Z"
 )
 _SLACK_PROGRESS_LABELS = (
     (r"🔀\s+Delegating\b", "Delegating work"),
@@ -3237,7 +3237,11 @@ class InkboxAdapter(BasePlatformAdapter):
 
     @staticmethod
     def _is_host_final_reply(chat_id, turn):
-        return bool(turn and _host_final_reply.get() == (str(chat_id), str(turn["id"])))
+        origin = reply_route.get() or {}
+        if not turn and origin.get("chat_id") != str(chat_id):
+            return False
+        source = turn["id"] if turn else origin.get("message_id")
+        return bool(source and _host_final_reply.get() == (str(chat_id), str(source)))
 
     async def _send_slack_progress(self, chat_id, content, metadata=None, reply_to=None, message_id=None):
         route, turn = self._slack_progress_context(chat_id, metadata, reply_to)

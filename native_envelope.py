@@ -598,6 +598,13 @@ async def complete(adapter, event, outcome):
         observer.cancel()
     if (event.metadata or {}).get("inkbox_interrupted"):
         outcome = "cancelled"
+    elif (getattr(event, "_inkbox_response_empty", False)
+          and str(getattr(outcome, "value", outcome)).lower() == "success"):
+        # Empty responses skip the host's final text delivery hook.
+        from .terminal_reply import adapter_reply_status
+        withheld, accepted_id = adapter_reply_status(adapter, (event.metadata or {}).get("inkbox_reply_route") or {})
+        if withheld and not accepted_id:
+            outcome = "failure"
     finished = getattr(event, "_inkbox_conversation_finished", None)
     completed = False
     try:

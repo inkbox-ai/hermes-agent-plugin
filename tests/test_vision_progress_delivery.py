@@ -54,3 +54,43 @@ def test_scheduling_progress_requires_a_known_action_and_preserves_approvals():
     assert not _is_hermes_admin_notice("⏰ Scheduling create", {"is_approval_prompt": True})
     assert not _is_hermes_admin_notice("⏰ Scheduling update for tomorrow")
     assert not _is_hermes_admin_notice("⏰ Scheduling a meeting")
+
+
+@pytest.mark.parametrize("body", ["⏰ Scheduling list (×2)", "⏰ Scheduling create (×10)"])
+def test_repeated_progress_requires_exact_counter(body):
+    assert _is_hermes_admin_notice(body)
+    assert not _is_hermes_admin_notice(body + " tomorrow")
+    assert not _is_hermes_admin_notice(body, {"is_approval_prompt": True})
+
+
+@pytest.mark.parametrize("chat_id,message_id,notice,delivered", [
+    ("chat", "event", None, True),
+    ("other", "event", None, False),
+    ("chat", "other", None, False),
+    ("chat", "event", "tool_progress", False),
+])
+def test_plain_email_final_matches_the_originating_event(chat_id, message_id, notice, delivered):
+    from inkbox_plugin.conversation import reply_route
+
+    async def run():
+        adapter = object.__new__(InkboxAdapter)
+        adapter._inkbox = Mock()
+        adapter._native_turns = None
+        adapter._reply_identity = Mock()
+        adapter._reply_identity.reply_all_email.return_value = NS(id="mail")
+        adapter._active_call_ws = adapter._last_inbound_email = adapter._voice_recently_closed = {}
+        adapter._stop_imessage_typing_for_chat = Mock()
+        adapter._remember_outbound_context = Mock()
+        route = dict(mode="email", message_id="event", chat_id="chat",
+                     stored_message_id="source", to_email="user@example.test")
+        origin = reply_route.set(route)
+        final = _host_final_reply.set((chat_id, message_id))
+        try:
+            result = await adapter.send("chat", "⏰ Scheduling create", metadata={"notice_type": notice})
+        finally:
+            _host_final_reply.reset(final)
+            reply_route.reset(origin)
+        assert adapter._reply_identity.reply_all_email.call_count == int(delivered)
+        assert result.message_id == ("mail" if delivered else "suppressed-admin-notice")
+
+    asyncio.run(run())
