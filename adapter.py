@@ -1736,7 +1736,7 @@ def _is_scheduled_notice(content, metadata):
     if any(str(metadata.get(key) or "").strip().lower() in _ADMIN_NOTICE_METADATA_TYPES
            for key in _ADMIN_NOTICE_METADATA_KEYS):
         return True
-    return bool(re.match(r"^⚠️?\s+Cron\s+(?:job\b|watchdog\b|monitor\b|['\"])", (content or "").lstrip()))
+    return bool(re.match(r"^[⚠⛔]️?\s+Cron\s+(?:job\b|watchdog\b|monitor\b|['\"])", (content or "").lstrip()))
 
 
 def _is_hermes_admin_notice(
@@ -10669,6 +10669,8 @@ class InkboxAdapter(BasePlatformAdapter):
                  "stored_message_id": str(item.get("id") or "") if channel == "email" else "",
                  "conversation_kind": "group" if event.source.chat_type == "group" else "direct"}
         hosted_conversation.scope_thread(event)
+        if channel in ("sms", "imessage"):
+            route["session_thread_id"] = event.source.thread_id
         journal = self._conversation_state()
         key = str(event.source.chat_id)
         journal.row(key)["chat_type"] = event.source.chat_type

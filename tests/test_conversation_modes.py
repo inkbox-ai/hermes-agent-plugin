@@ -126,6 +126,17 @@ def ordinary_adapter(tmp_path):
     return adapter
 
 
+def test_text_schedule_keeps_session_and_transport_threads_separate(tmp_path, monkeypatch):
+    from inkbox_plugin import hosted_conversation
+
+    event = ordinary_event(1, "+15555550101", "@agent remind me")
+    monkeypatch.setattr(hosted_conversation, "scope_thread", lambda e: setattr(e.source, "thread_id", "inkbox-original"))
+    assert ordinary_adapter(tmp_path)._prepare_conversation_event(event)
+    route = event.metadata["inkbox_reply_route"]
+    assert route["thread_id"] == "sms:group-1"
+    assert route["session_thread_id"] == "inkbox-original"
+
+
 def test_ordinary_quiet_context_survives_restart_and_cannot_change_active_route(tmp_path):
     first = ordinary_adapter(tmp_path)
     quiet = ordinary_event(1, "+15555550101", "Dinner at eight")

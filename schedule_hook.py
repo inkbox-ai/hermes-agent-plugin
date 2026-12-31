@@ -1,4 +1,4 @@
-"""Pin email context to the active native cron create and protect replay."""
+"""Bind scheduled replies to their conversation and protect email creation from replay."""
 
 from __future__ import annotations
 
@@ -14,7 +14,6 @@ def is_create(tool_name, args):
     return (
         tool_name == "cronjob_manage" and isinstance(args, dict)
         and str(args.get("action", "")).strip().lower() == "create"
-        and not args.get("no_agent") and bool(args.get("prompt"))
     )
 
 
@@ -24,20 +23,39 @@ def email_route(turn):
     return None
 
 
+def _original_text_job(reference, source):
+    # A job can be edited from a different chat, even by the same contact.
+    try:
+        from cron.jobs import resolve_job_ref
+
+        job = resolve_job_ref(reference) or {}
+        origin = job.get("origin") or {}
+        thread = source.get("session_thread_id") or source.get("thread_id")
+        if (thread and source.get("chat_id") and origin.get("platform") == "inkbox"
+                and origin.get("chat_id") == source["chat_id"] and origin.get("thread_id") == thread):
+            return job.get("id")
+    except Exception:
+        return None
+    return None
+
+
 def modify(owner, key, tool_call_id, args):
     """Apply the default and requester block before Hermes checks approval."""
-    if tool_call_id and key in owner.native_only_turns:
-        return None
-    turn = owner.turns.get(key)
-    if turn is None or not tool_call_id:
-        return {"action": "block", "message": "An active native turn is required to create this schedule."}
-    source = turn[3]
-    if turn[2] != "inkbox" or source.get("companion") or source.get("mode") not in ("email", "imessage", "sms"):
-        return None
+    update = str(args.get("action", "")).strip().lower() == "update"
     deliver = args.get("deliver") or ""
     parts = deliver if isinstance(deliver, (list, tuple)) else [deliver]
     targets = {target.strip().lower() for part in parts for target in str(part).split(",") if target.strip()}
     origin = bool(targets & {"origin", "inkbox"})
+    if update and not origin:
+        return None
+    if tool_call_id and key in owner.native_only_turns:
+        return None
+    turn = owner.turns.get(key)
+    if turn is None or not tool_call_id:
+        return {"action": "block", "message": "An active native turn is required to change this schedule."}
+    source = turn[3]
+    if turn[2] != "inkbox" or source.get("companion") or source.get("mode") not in ("email", "imessage", "sms"):
+        return None
     if origin and targets - {"origin", "inkbox"}:
         return {"action": "block", "message": "Schedule the original conversation separately from other destinations."}
     if source.get("mode") in ("imessage", "sms") and (not targets or origin):
@@ -46,9 +64,19 @@ def modify(owner, key, tool_call_id, args):
         destination = target(source)
         if not destination:
             return {"action": "block", "message": "No verified text conversation for this schedule."}
-        return {"action": "modify", "args": {"deliver": destination}}
+        changes = {"deliver": destination}
+        if update:
+            job_id = _original_text_job(args.get("job_id"), source)
+            if not job_id or owner.turns.get(key) is not turn:
+                return {"action": "block", "message": "Edit this schedule in its original text conversation or recreate it."}
+            changes["job_id"] = job_id
+        return {"action": "modify", "args": changes}
     route = email_route(turn)
     if route is None:
+        return None
+    if update or args.get("no_agent") or not args.get("prompt"):
+        if origin or not targets:
+            return {"action": "block", "message": "To reply to this email, create a new schedule with a prompt and agent enabled."}
         return None
     source_id = route.get("stored_message_id") if route.get("conversation_kind") != "group" else None
     try:
@@ -84,7 +112,7 @@ def _error(message):
 
 def execute(owner, tool_name, args, original_args, next_call, session_id="", turn_id="", tool_call_id="", **kwargs):
     """A native create is local. Never dispatch it again after losing its receipt."""
-    if not is_create(tool_name, args):
+    if not is_create(tool_name, args) or args.get("no_agent") or not args.get("prompt"):
         return next_call(args)
     key = (session_id, turn_id)
     if tool_call_id and key in owner.native_only_turns:

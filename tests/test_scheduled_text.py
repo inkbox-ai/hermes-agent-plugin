@@ -50,12 +50,12 @@ def test_scheduled_content_allows_emoji_but_rejects_diagnostics(mode):
     chat = f"scheduled-{mode}-{cid}"
     meta = {"job_id": "job", "_inkbox_execution": "one"}
     for text in ["⏰ Reminder: call mom", "📝 Reminder", "✅ Done", "📋 Today", "✓ Backup finished",
-                 "⚠️ Rent is due", "⚡ Start", "💡 Tip", "⏳ Ready"]:
+                 "⚠️ Rent is due", "⚡ Start", "💡 Tip", "⏳ Ready", "⛔ Road closed"]:
         assert asyncio.run(adapter.send(chat, text, metadata=meta)).success
         assert send.call_args.kwargs["text"] == text
     send.reset_mock()
     for text in ["⚠️ Cron 'test' failed: details", "⚠ Cron job 'test' was auto-paused",
-                 "⚠ Cron monitor 'test' source failed"]:
+                 "⚠ Cron monitor 'test' source failed", "⛔ Cron 'test' did not run: check configuration"]:
         assert not asyncio.run(adapter.send(chat, text, metadata=meta)).success
     assert not asyncio.run(adapter.send(chat, "Details", metadata=meta | {"notice_type": "admin"})).success
     send.assert_not_called()

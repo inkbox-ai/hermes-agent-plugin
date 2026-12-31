@@ -172,7 +172,7 @@ class RemoteTools:
             from . import schedule_hook
 
             args = kwargs.get("args")
-            if schedule_hook.is_create(tool_name, args):
+            if isinstance(args, dict) and str(args.get("action", "")).strip().lower() in ("create", "update"):
                 return schedule_hook.modify(self, (str(session_id), str(turn_id)), kwargs.get("tool_call_id"), args)
         turn = self.turns.get((str(session_id), str(turn_id)))
         if turn is None or tool_name not in turn[1]:

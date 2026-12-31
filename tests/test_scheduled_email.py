@@ -1,6 +1,7 @@
 """Hosted email scheduling consumes only a verified, direct reply destination."""
 
 import json
+import sys
 from types import SimpleNamespace as NS
 from uuid import uuid4
 
@@ -230,3 +231,52 @@ def test_explicit_email_origin_uses_verified_requester(native, route, deliver, d
     assert str(route[1].id) in calls[0]["prompt"]
     assert not create("mixed", deliver="origin,all")["success"]
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("direct", [False, True])
+@pytest.mark.parametrize("job", [
+    {"no_agent": True, "script": "check.sh"},
+    {"no_agent": True, "script": "check.sh", "prompt": None},
+    {"skills": ["check"], "prompt": None},
+])
+def test_non_prompt_schedules_use_only_supported_destinations(native, direct, job):
+    owner, create, calls = native
+    for delivery in (None, "origin", ["inkbox"]):
+        assert not create(direct=direct, deliver=delivery, **job)["success"]
+    assert create(direct=direct, deliver="local", **job)["success"]
+    assert calls.pop()["deliver"] == "local"
+
+    source = owner.turns["session", "turn"][3]
+    for channel in ("sms", "imessage"):
+        source.update(mode=channel, conversation_id=str(uuid4()))
+        for delivery in (None, "origin", ["inkbox"]):
+            assert create(direct=direct, deliver=delivery, **job)["success"]
+            assert calls.pop()["deliver"] == f"inkbox:scheduled-{channel}-{source['conversation_id']}"
+    assert not calls
+
+
+@pytest.mark.parametrize("direct", [False, True])
+@pytest.mark.parametrize("channel", ["sms", "imessage"])
+def test_delivery_edit_requires_original_conversation(native, monkeypatch, direct, channel):
+    owner, create, calls = native
+    edit = dict(action="update", job_id="daily", direct=direct)
+    assert not create(**edit, deliver="origin")["success"]
+    source = owner.turns["session", "turn"][3]
+    source.update(mode=channel, conversation_id=str(uuid4()), chat_id="contact", session_thread_id="inkbox-original")
+    origin = {"platform": "inkbox", "chat_id": "contact", "thread_id": "inkbox-original"}
+    job = {"id": "job123", "origin": origin}
+    monkeypatch.setitem(sys.modules, "cron.jobs", NS(resolve_job_ref=lambda ref: job if ref == "daily" else None))
+    for delivery in ("origin", ["inkbox"]):
+        assert create(**edit, deliver=delivery)["success"]
+        saved = calls.pop()
+        assert saved["job_id"] == "job123"
+        assert saved["deliver"] == f"inkbox:scheduled-{channel}-{source['conversation_id']}"
+    assert not create(**edit, deliver="origin,all")["success"]
+    for change in ({"thread_id": "inkbox-other"}, {"chat_id": "other"}, {"platform": "other"}):
+        job["origin"] = origin | change
+        assert not create(**edit, deliver="origin")["success"]
+    job.clear()
+    assert not create(**edit, deliver="origin")["success"]
+    assert not calls
+    assert create(**edit, deliver="local")["success"]
+    assert calls.pop()["deliver"] == "local"

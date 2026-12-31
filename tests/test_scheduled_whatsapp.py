@@ -146,4 +146,5 @@ def test_scheduled_result_is_not_progress(gateway, router):
     adapter, post = gateway()
     assert asyncio.run(adapter.send(CHAT, "⏰ Reminder: call mom", metadata=router())).success
     assert not asyncio.run(adapter.send(CHAT, "⚠️ Cron 'test' failed: details", metadata=router())).success
+    assert not asyncio.run(adapter.send(CHAT, "⛔ Cron 'test' did not run: check configuration", metadata=router())).success
     post.assert_called_once()
