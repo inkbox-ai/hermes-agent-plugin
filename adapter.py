@@ -1731,6 +1731,14 @@ def _is_host_model_failure(content: str) -> bool:
     return bool(_HOST_MODEL_FAILURE_RE.match((content or "").lstrip().lstrip(chr(0xFEFF))))
 
 
+def _is_scheduled_notice(content, metadata):
+    # Final reminders can start with the same glyphs as interactive progress updates.
+    if any(str(metadata.get(key) or "").strip().lower() in _ADMIN_NOTICE_METADATA_TYPES
+           for key in _ADMIN_NOTICE_METADATA_KEYS):
+        return True
+    return bool(re.match(r"^⚠️?\s+Cron\s+(?:job\b|watchdog\b|monitor\b|['\"])", (content or "").lstrip()))
+
+
 def _is_hermes_admin_notice(
     content: str,
     metadata: Optional[Dict[str, Any]] = None,
@@ -3760,7 +3768,7 @@ class InkboxAdapter(BasePlatformAdapter):
                     return SendResult(success=True, message_id="suppressed-silent-marker")
                 limit = IMESSAGE_MAX_LENGTH if destination[0] == "imessage" else SMS_MAX_LENGTH
                 if (reply_to or len(content or "") > limit or _is_host_model_failure(content)
-                        or _is_hermes_admin_notice(content, scheduled)):
+                        or _is_scheduled_notice(content, scheduled)):
                     return SendResult(success=False, error="Invalid scheduled text result",
                                       raw_response={"inkbox_no_retry": True})
                 return await scheduled_text.send(self, destination, content, scheduled)
@@ -3770,7 +3778,7 @@ class InkboxAdapter(BasePlatformAdapter):
         if "job_id" in scheduled and scheduled_whatsapp.whatsapp_route(chat_id, scheduled.get("thread_id")):
             if (content or "").strip().upper() == "[SILENT]":
                 return SendResult(success=True, message_id="suppressed-silent-marker")
-            if reply_to or _is_host_model_failure(content) or _is_hermes_admin_notice(content, scheduled):
+            if reply_to or _is_host_model_failure(content) or _is_scheduled_notice(content, scheduled):
                 return SendResult(success=False, error="Invalid scheduled WhatsApp result",
                                   raw_response={"inkbox_no_retry": True})
             return await scheduled_whatsapp.send(self, chat_id, content, scheduled)

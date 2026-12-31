@@ -142,7 +142,8 @@ def test_missing_context_still_defaults_to_local(native, monkeypatch):
     monkeypatch.setattr(email, "_destination", lambda *_: None)
     assert create(prompt="Check site")["requester_warning"] == email.WARNING
     assert calls == [{"action": "create", "prompt": "Check site", "deliver": "local"}]
-    assert create("c2", deliver="origin")["success"] and calls[-1]["deliver"] == "origin"
+    assert not create("c2", deliver="origin")["success"]
+    assert len(calls) == 1
     assert create("c3", prompt="雪" * 1365)["requester_warning"] == email.WARNING
 
 
@@ -218,3 +219,14 @@ def test_context_only_reaches_correct_turn(native):
         assert owner.begin("s", "v", "cli") is None
     finally:
         reply_route.reset(token)
+
+@pytest.mark.parametrize("deliver", ["origin", "inkbox", ["origin"]])
+@pytest.mark.parametrize("direct", [True, False])
+def test_explicit_email_origin_uses_verified_requester(native, route, deliver, direct):
+    _, create, calls = native
+    assert create(prompt="Send the results", deliver=deliver, direct=direct)["success"]
+    assert calls[0]["deliver"] == "local"
+    assert "Email the final result to the original requester once" in calls[0]["prompt"]
+    assert str(route[1].id) in calls[0]["prompt"]
+    assert not create("mixed", deliver="origin,all")["success"]
+    assert len(calls) == 1

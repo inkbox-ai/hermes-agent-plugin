@@ -2,6 +2,7 @@
 
 ## 0.2.54 (unreleased)
 
+- Preserve emoji in scheduled replies and verify the original requester for email reminders.
 - Keep scheduled text replies in their original conversation across restarts.
 - Preserve tool result order and suppress repeated model error notices.
 

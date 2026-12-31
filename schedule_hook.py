@@ -32,8 +32,15 @@ def modify(owner, key, tool_call_id, args):
     if turn is None or not tool_call_id:
         return {"action": "block", "message": "An active native turn is required to create this schedule."}
     source = turn[3]
-    if (turn[2] == "inkbox" and source.get("mode") in ("imessage", "sms") and not source.get("companion")
-            and str(args.get("deliver") or "").strip().lower() in ("", "origin")):
+    if turn[2] != "inkbox" or source.get("companion") or source.get("mode") not in ("email", "imessage", "sms"):
+        return None
+    deliver = args.get("deliver") or ""
+    parts = deliver if isinstance(deliver, (list, tuple)) else [deliver]
+    targets = {target.strip().lower() for part in parts for target in str(part).split(",") if target.strip()}
+    origin = bool(targets & {"origin", "inkbox"})
+    if origin and targets - {"origin", "inkbox"}:
+        return {"action": "block", "message": "Schedule the original conversation separately from other destinations."}
+    if source.get("mode") in ("imessage", "sms") and (not targets or origin):
         from .scheduled_text import target
 
         destination = target(source)
@@ -45,7 +52,12 @@ def modify(owner, key, tool_call_id, args):
         return None
     source_id = route.get("stored_message_id") if route.get("conversation_kind") != "group" else None
     try:
-        prompt, attached = scheduled_email.prepare(read_runtime_config(), args["prompt"], source_id)
+        task = args["prompt"]
+        if origin:
+            task += "\nEmail the final result to the original requester once, using the original email context."
+        prompt, attached = scheduled_email.prepare(read_runtime_config(), task, source_id)
+        if origin and not attached:
+            return {"action": "block", "message": "No verified email conversation for this schedule."}
     except ValueError as error:
         return {"action": "block", "message": str(error)}
     except Exception:
@@ -57,7 +69,7 @@ def modify(owner, key, tool_call_id, args):
         if not attached:
             owner.schedule_warnings.add((*key, tool_call_id))
     changes = {"prompt": prompt}
-    if not str(args.get("deliver") or "").strip():
+    if not targets or origin:
         changes["deliver"] = "local"
     return {"action": "modify", "args": changes}
 

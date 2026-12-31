@@ -17,6 +17,8 @@ def test_text_reminder_after_restart(mode):
     assert schedule_hook.modify(owner, "key", "call", {"deliver": "local"}) is None
     deliver = schedule_hook.modify(owner, "key", "call", {"deliver": "origin"})["args"]["deliver"]
     assert deliver == schedule_hook.modify(owner, "key", "call", {})["args"]["deliver"]
+    assert deliver == schedule_hook.modify(owner, "key", "call", {"deliver": "inkbox"})["args"]["deliver"]
+    assert schedule_hook.modify(owner, "key", "call", {"deliver": "origin,all"})["action"] == "block"
     chat = deliver.removeprefix("inkbox:")
     send = Mock(return_value=NS(id="out", conversation_id=cid, status="queued", delivery_status="queued"))
     identity = NS(id="agent", **{"send_text" if mode == "sms" else "send_imessage": send})
@@ -37,3 +39,23 @@ def test_text_reminder_after_restart(mode):
     route.clear()
     route["mode"] = mode
     assert schedule_hook.modify(owner, "key", "call", {})["action"] == "block"
+
+@pytest.mark.parametrize("mode", ["sms", "imessage"])
+def test_scheduled_content_allows_emoji_but_rejects_diagnostics(mode):
+    cid = str(uuid4())
+    send = Mock(return_value=NS(id="out", conversation_id=cid, status="sent", delivery_status="sent"))
+    adapter = object.__new__(InkboxAdapter)
+    adapter._identity_id = "agent"
+    adapter._reply_identity = NS(id="agent", send_text=send, send_imessage=send)
+    chat = f"scheduled-{mode}-{cid}"
+    meta = {"job_id": "job", "_inkbox_execution": "one"}
+    for text in ["⏰ Reminder: call mom", "📝 Reminder", "✅ Done", "📋 Today", "✓ Backup finished",
+                 "⚠️ Rent is due", "⚡ Start", "💡 Tip", "⏳ Ready"]:
+        assert asyncio.run(adapter.send(chat, text, metadata=meta)).success
+        assert send.call_args.kwargs["text"] == text
+    send.reset_mock()
+    for text in ["⚠️ Cron 'test' failed: details", "⚠ Cron job 'test' was auto-paused",
+                 "⚠ Cron monitor 'test' source failed"]:
+        assert not asyncio.run(adapter.send(chat, text, metadata=meta)).success
+    assert not asyncio.run(adapter.send(chat, "Details", metadata=meta | {"notice_type": "admin"})).success
+    send.assert_not_called()
