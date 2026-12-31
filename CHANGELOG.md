@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.54 (unreleased)
+
+- Keep scheduled text replies in their original conversation across restarts.
+- Preserve tool result order and suppress repeated model error notices.
+
 ## 0.2.53 (unreleased)
 
 - Count a confirmed email or SMS reply as delivered when Hermes skips the automatic response.

@@ -812,3 +812,26 @@ def test_restart_inside_native_producer(tmp_path, monkeypatch, outcome):
         asyncio.run(scenario())
     finally:
         ledger.close()
+
+
+def test_history_preserves_tool_results(monkeypatch):
+    bundle = event("persistent")["hosted_delivery"]["conversation"]
+    adapter = NS(_identity_id="identity", _managed_receiver=NS(inbox=NS(activation_id=bundle["activation_id"])))
+    msg = NS(metadata={"inkbox_history": hosted._reference(bundle)}, source=NS(chat_type="dm"))
+    monkeypatch.setattr(hosted, "_refresh", AsyncMock(return_value=bundle))
+    messages = [{"role": "user", "content": "Book?"}]
+    for ids in (["a", "b"], ["c"]):
+        messages.extend([
+            {"role": "assistant", "content": [{"type": "tool_use", "id": i} for i in ids]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": i} for i in ids]},
+        ])
+
+    async def run():
+        async with hosted.model_turn(adapter, msg):
+            hosted.begin_model_turn("sid", turn_id="turn")
+            for history in (messages, messages[1:]):
+                wire = await asyncio.to_thread(hosted.inject_context, request={"messages": history},
+                                               session_id="sid", turn_id="turn", next_call=lambda x: x)
+                assert wire["messages"][-4:] == messages[1:]
+                assert ("MEMORY" in str(wire)) == (history == messages)
+    asyncio.run(run())

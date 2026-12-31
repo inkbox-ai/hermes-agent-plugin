@@ -31,6 +31,15 @@ def modify(owner, key, tool_call_id, args):
     turn = owner.turns.get(key)
     if turn is None or not tool_call_id:
         return {"action": "block", "message": "An active native turn is required to create this schedule."}
+    source = turn[3]
+    if (turn[2] == "inkbox" and source.get("mode") in ("imessage", "sms") and not source.get("companion")
+            and str(args.get("deliver") or "").strip().lower() in ("", "origin")):
+        from .scheduled_text import target
+
+        destination = target(source)
+        if not destination:
+            return {"action": "block", "message": "No verified text conversation for this schedule."}
+        return {"action": "modify", "args": {"deliver": destination}}
     route = email_route(turn)
     if route is None:
         return None

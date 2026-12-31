@@ -149,7 +149,7 @@ def test_missing_context_still_defaults_to_local(native, monkeypatch):
 def test_unchanged_edits_and_other_channels(native):
     owner, create, calls = native
     create(action="update", prompt="Edit")
-    owner.turns["session", "turn"][3]["mode"] = "sms"
+    owner.turns["session", "turn"][3]["mode"] = "whatsapp"
     create(prompt="Check site")
     assert calls == [{"action": "update", "prompt": "Edit"}, {"action": "create", "prompt": "Check site"}]
 

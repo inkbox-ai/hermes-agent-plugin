@@ -376,7 +376,17 @@ def inject_context(*, request, next_call, session_id="", turn_id=None, **kwargs)
     if not isinstance(request.get(key), list):
         return next_call(request)
     messages = list(request[key])
-    index = next((i for i in reversed(range(len(messages))) if isinstance(messages[i], dict) and messages[i].get("role") == "user"), None)
+    # A user-role tool result must immediately follow its assistant tool call.
+    index = None
+    for i in reversed(range(len(messages))):
+        message = messages[i]
+        if not isinstance(message, dict) or message.get("role") != "user":
+            continue
+        blocks = message.get("content")
+        if isinstance(blocks, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in blocks):
+            continue
+        index = i
+        break
     if index is None:
         return next_call(request)
     # Hermes runs synchronous provider middleware in a model worker. Never

@@ -1701,10 +1701,16 @@ _ADMIN_NOTICE_METADATA_TYPES: frozenset = frozenset({
 # Hermes reports a model provider refusal to the chat itself (a status line and
 # then the turn's final reply), quoting the provider's error. A correspondent
 # gets one short reply instead.
-MODEL_FAILURE_REPLY = "Sorry, I hit an error while working on that and had to stop. Try sending it again."
+MODEL_FAILURE_REPLY = "Sorry, I hit an error while working on that and had to stop. Check what completed before retrying."
 _MODEL_FAILURE_REPLY_WINDOW_SECONDS = 120.0
 _HOST_MODEL_FAILURE_RE = re.compile(
     r"^(?:\W*(?:billing or credits exhausted\s*[:\u2014-]"
+    r"|[^\n]{0,80}?\brejected this request as malformed, so the model didn't answer\."
+    r"|[^\n]{0,80}?\brequires user and assistant turns to strictly alternate and rejected this conversation's shape"
+    r"|[^\n]{0,80}?\brefused this request because of a policy on your account"
+    r"|hermes couldn't verify [^\n]{1,80}?'s security certificate, so the connection was refused"
+    r"|this conversation holds a result from a connected app that may only go to a model that does not train on your data"
+    r"|a firewall/CDN in front of [^\n]{1,80}? blocked the request before it reached the model"
     r"|provider reported usage/credit exhaustion\b"
     r"|[^\n]{0,80}?\brejected your (?:api key|sign-in), so the model can't be reached\."
     r"|[^\n]{0,80}?\brejected the request and retrying won't help\. pick another model with /model"
@@ -3744,8 +3750,23 @@ class InkboxAdapter(BasePlatformAdapter):
         these are CLI chatter that never belongs in a real user's email or
         SMS thread.  See ``_is_hermes_admin_notice`` for the prefix list.
         """
-        from . import scheduled_whatsapp
+        from . import scheduled_text, scheduled_whatsapp
         scheduled = metadata or {}
+        if "job_id" in scheduled:
+            thread = scheduled.get("thread_id")
+            destination = scheduled_text.address(chat_id, thread)
+            if destination:
+                if (content or "").strip().upper() == "[SILENT]":
+                    return SendResult(success=True, message_id="suppressed-silent-marker")
+                limit = IMESSAGE_MAX_LENGTH if destination[0] == "imessage" else SMS_MAX_LENGTH
+                if (reply_to or len(content or "") > limit or _is_host_model_failure(content)
+                        or _is_hermes_admin_notice(content, scheduled)):
+                    return SendResult(success=False, error="Invalid scheduled text result",
+                                      raw_response={"inkbox_no_retry": True})
+                return await scheduled_text.send(self, destination, content, scheduled)
+            if str(thread).startswith("inkbox-") and not scheduled.get("mode") and not scheduled_whatsapp.whatsapp_route(chat_id, thread):
+                return SendResult(success=False, error="Schedule requires an explicit reply destination",
+                                  raw_response={"inkbox_no_retry": True})
         if "job_id" in scheduled and scheduled_whatsapp.whatsapp_route(chat_id, scheduled.get("thread_id")):
             if (content or "").strip().upper() == "[SILENT]":
                 return SendResult(success=True, message_id="suppressed-silent-marker")
@@ -3786,11 +3807,12 @@ class InkboxAdapter(BasePlatformAdapter):
             for key, at in list(replied.items()):
                 if now - at > _MODEL_FAILURE_REPLY_WINDOW_SECONDS:
                     replied.pop(key, None)
-            if str(chat_id) in replied:
+            failure_key = (str(chat_id), str((metadata or {}).get("message_id") or reply_to or ""))
+            if failure_key in replied:
                 logger.info("[Inkbox] Suppressed a repeated model failure notice for chat %s", chat_id)
                 self._stop_imessage_typing_for_chat(chat_id)
                 return SendResult(success=True, message_id="suppressed-model-failure-notice")
-            replied[str(chat_id)] = now
+            replied[failure_key] = now
             from inkbox.model_refusals import refusal_reply
             # An account refusal gets the reply that says how to fix it; never the provider's text.
             refusal = refusal_reply(content)
@@ -10869,6 +10891,9 @@ async def send_inkbox_direct(
     cron delivery and ``send_message`` calls outside an active gateway.
     """
     from .scheduled_whatsapp import whatsapp_route
+    if (str(chat_id).removeprefix("inkbox:").startswith("scheduled-")
+            or str(thread_id).startswith(("inkbox-", "imessage:", "sms:"))):
+        return {"error": "Scheduled delivery requires a verified gateway route"}
     if whatsapp_route(chat_id, thread_id):
         return {"error": "WhatsApp delivery requires the authorized gateway"}
     if not INKBOX_AVAILABLE:
