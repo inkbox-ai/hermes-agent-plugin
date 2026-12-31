@@ -40,6 +40,48 @@ def test_text_reminder_after_restart(mode):
     route["mode"] = mode
     assert schedule_hook.modify(owner, "key", "call", {})["action"] == "block"
 
+@pytest.mark.parametrize("method", ["send_image_file", "send_document", "send_video", "send_voice"])
+@pytest.mark.parametrize("thread", [False, True])
+def test_scheduled_imessage_attachment_uses_pinned_conversation(tmp_path, method, thread):
+    cid = str(uuid4())
+    target = f"scheduled-imessage-{cid}"
+    chat = "contact" if thread else target
+    meta = {"notify": True}
+    if thread:
+        meta["thread_id"] = "inkbox:" + target
+    adapter = object.__new__(InkboxAdapter)
+    adapter.platform = NS(value="inkbox")
+    adapter._active_call_ws = {}
+    adapter._last_inbound_modality = {chat: "whatsapp"}
+    adapter._last_inbound_imessage = {chat: {"conversation_id": str(uuid4())}}
+    adapter._inkbox = Mock()
+    identity = adapter._reply_identity = Mock()
+    adapter._identity_id = identity.id = "agent"
+    url = "https://media.example.com/file.png"
+    identity.upload_imessage_media.return_value = NS(media_url=url)
+    identity.send_imessage.return_value = NS(id="sent", status="queued", conversation_id=cid)
+    file = tmp_path / "file.png"
+    file.write_bytes(b"image")
+    result = asyncio.run(getattr(adapter, method)(chat, str(file), metadata=meta))
+    assert result.success
+    identity.upload_imessage_media.assert_called_once()
+    assert identity.send_imessage.call_args.kwargs["conversation_id"] == cid
+    assert identity.send_imessage.call_args.kwargs["media_urls"] == [url]
+
+
+def test_invalid_scheduled_media_never_falls_back_to_a_cached_destination(tmp_path):
+    chat = "scheduled-imessage-invalid"
+    adapter = object.__new__(InkboxAdapter)
+    adapter._last_inbound_imessage = {chat: {"conversation_id": str(uuid4())}}
+    identity = adapter._reply_identity = Mock()
+    adapter._identity_id = identity.id = "agent"
+    file = tmp_path / "image.png"
+    file.write_bytes(b"image")
+    assert not asyncio.run(adapter.send_image_file(chat, str(file))).success
+    identity.upload_imessage_media.assert_not_called()
+    identity.send_imessage.assert_not_called()
+
+
 @pytest.mark.parametrize("mode", ["sms", "imessage"])
 def test_scheduled_content_allows_emoji_but_rejects_diagnostics(mode):
     cid = str(uuid4())

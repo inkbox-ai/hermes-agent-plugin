@@ -30,6 +30,28 @@ def address(chat, thread):
     return None
 
 
+def pinned_imessage(chat, metadata):
+    """Resolve a scheduled attachment without consulting the contact's latest conversation."""
+    meta = metadata or {}
+    thread = meta.get("thread_id")
+    if str(chat).startswith(("companion:", "slack:", "whatsapp:")) or meta.get("inkbox_recovery_target"):
+        return None
+    pins = {str(raw).removeprefix("inkbox:") for raw in (chat, thread)
+            if str(raw).startswith(("scheduled-imessage-", "inkbox:scheduled-imessage-"))}
+    if not pins:
+        return None
+    destination = address(chat, thread)
+    if len(pins) != 1 or not destination or meta.get("mode") not in (None, "", "imessage"):
+        return ""
+    mode, conversation = destination
+    try:
+        if mode == "imessage" and str(UUID(conversation)) == conversation and "scheduled-imessage-" + conversation in pins:
+            return conversation
+    except ValueError:
+        pass
+    return ""
+
+
 async def send(adapter, destination, content, metadata):
     """Retry only with the same execution and destination."""
     from gateway.platforms.base import SendResult

@@ -81,10 +81,11 @@ from __future__ import annotations
 
 import asyncio
 try:
-    from . import hosted_conversation, managed_work
+    from . import hosted_conversation, managed_work, scheduled_text
 except ImportError:
     import hosted_conversation
     import managed_work
+    import scheduled_text
 import hashlib
 import json
 import logging
@@ -3326,6 +3327,8 @@ class InkboxAdapter(BasePlatformAdapter):
             return SendResult(success=False, error=f"Slack file delivery failed or could not be confirmed: {exc}", raw_response={"inkbox_no_retry": True})
 
     def _is_whatsapp_media_route(self, chat_id, metadata):
+        if scheduled_text.pinned_imessage(chat_id, metadata) is not None:
+            return False
         if str(chat_id).startswith("companion:"):
             receiver = getattr(self, "_companion", None)
             row = receiver.rows.get(str(chat_id).removeprefix("companion:")) if receiver else None
@@ -3340,6 +3343,8 @@ class InkboxAdapter(BasePlatformAdapter):
         metadata: Optional[Dict[str, Any]],
     ) -> bool:
         """Whether a native media send belongs on the iMessage channel."""
+        if scheduled_text.pinned_imessage(chat_id, metadata) is not None:
+            return True
         if self._is_slack_media_route(chat_id, metadata):
             return False
         if str(chat_id).startswith("companion:"):
@@ -3366,6 +3371,9 @@ class InkboxAdapter(BasePlatformAdapter):
         metadata: Optional[Dict[str, Any]],
     ) -> Tuple[str, str, str]:
         """Resolve conversation id, recipient number, and thread id."""
+        pinned = scheduled_text.pinned_imessage(chat_id, metadata)
+        if pinned is not None:
+            return pinned, "", str((metadata or {}).get("thread_id") or "")
         if str(chat_id).startswith("companion:"):
             receiver = self._companion
             row = receiver.rows.get(str(chat_id).removeprefix("companion:")) if receiver else None
@@ -3417,6 +3425,11 @@ class InkboxAdapter(BasePlatformAdapter):
         local_path: Optional[str] = None,
     ) -> SendResult:
         """Upload local media when needed, then send one native iMessage attachment."""
+        pinned = scheduled_text.pinned_imessage(chat_id, metadata)
+        if pinned is not None:
+            sender = getattr(self, "_reply_identity", None)
+            if not pinned or not sender or str(sender.id) != str(self._identity_id):
+                return SendResult(success=False, error="Invalid scheduled iMessage destination")
         receiver = self._companion if str(chat_id).startswith("companion:") else None
         row = receiver.rows.get(str(chat_id).removeprefix("companion:")) if receiver else None
         turn = receiver.active.get(str(chat_id)) if receiver else None
@@ -3758,7 +3771,7 @@ class InkboxAdapter(BasePlatformAdapter):
         these are CLI chatter that never belongs in a real user's email or
         SMS thread.  See ``_is_hermes_admin_notice`` for the prefix list.
         """
-        from . import scheduled_text, scheduled_whatsapp
+        from . import scheduled_whatsapp
         scheduled = metadata or {}
         if "job_id" in scheduled:
             thread = scheduled.get("thread_id")
