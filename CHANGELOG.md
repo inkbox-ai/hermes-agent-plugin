@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.54 (unreleased)
+
+- Send scheduled iMessage attachments to the same conversation as the reminder text.
+- Preserve emoji in scheduled replies and verify the original requester for email reminders.
+- Keep scheduled text replies, including script results, in their original conversation across restarts and edits.
+- Reject unverifiable email delivery when scheduling and keep configuration alerts out of reminders.
+- Preserve tool result order and suppress repeated model error notices.
+
 ## 0.2.53 (unreleased)
 
 - Count a confirmed email or SMS reply as delivered when Hermes skips the automatic response.

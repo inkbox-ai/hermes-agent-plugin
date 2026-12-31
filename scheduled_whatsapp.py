@@ -34,6 +34,8 @@ def install() -> None:
     @wraps(original)
     def metadata(t):
         thread, text, media = original(t)
+        if t.platform_name == "inkbox" and t.job.get("execution_id"):
+            text = {**text, "_inkbox_execution": t.job["execution_id"]}
         if (t.platform_name == "inkbox" and t.origin_target and t.job.get("deliver") == "origin"
                 and str(t.chat_id).startswith("whatsapp:") and t.chat_id == thread
                 and t.origin.get("chat_id") == thread == t.origin.get("thread_id")

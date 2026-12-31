@@ -161,3 +161,23 @@ def test_other_refusals_send_the_generic_reply_without_provider_text(monkeypatch
     adapter = _email_adapter(monkeypatch, sent)
     assert asyncio.run(adapter.send("email:thread-1", content)).success
     assert sent == [MODEL_FAILURE_REPLY]
+
+
+def test_malformed_status_and_final_are_one_safe_reply(monkeypatch):
+    sent = []
+    adapter = _email_adapter(monkeypatch, sent)
+    for text in ("❌ Provider rejected the request and retrying won't help: HTTP 400: private",
+                 "Provider rejected this request as malformed, so the model didn't answer. Start a clean session with /new"):
+        assert asyncio.run(adapter.send("email:thread-1", text)).success
+    assert sent == [MODEL_FAILURE_REPLY]
+
+
+@pytest.mark.parametrize("text", [
+    "Provider requires user and assistant turns to strictly alternate and rejected this conversation's shape.",
+    "Provider refused this request because of a policy on your account",
+    "Hermes couldn't verify Provider's security certificate, so the connection was refused.",
+    "This conversation holds a result from a connected app that may only go to a model that does not train on your data",
+    "A firewall/CDN in front of Provider blocked the request before it reached the model.",
+])
+def test_other_terminal_failures_are_filtered(text):
+    assert _is_host_model_failure(text)

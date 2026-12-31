@@ -81,10 +81,11 @@ from __future__ import annotations
 
 import asyncio
 try:
-    from . import hosted_conversation, managed_work
+    from . import hosted_conversation, managed_work, scheduled_text
 except ImportError:
     import hosted_conversation
     import managed_work
+    import scheduled_text
 import hashlib
 import json
 import logging
@@ -1701,10 +1702,16 @@ _ADMIN_NOTICE_METADATA_TYPES: frozenset = frozenset({
 # Hermes reports a model provider refusal to the chat itself (a status line and
 # then the turn's final reply), quoting the provider's error. A correspondent
 # gets one short reply instead.
-MODEL_FAILURE_REPLY = "Sorry, I hit an error while working on that and had to stop. Try sending it again."
+MODEL_FAILURE_REPLY = "Sorry, I hit an error while working on that and had to stop. Check what completed before retrying."
 _MODEL_FAILURE_REPLY_WINDOW_SECONDS = 120.0
 _HOST_MODEL_FAILURE_RE = re.compile(
     r"^(?:\W*(?:billing or credits exhausted\s*[:\u2014-]"
+    r"|[^\n]{0,80}?\brejected this request as malformed, so the model didn't answer\."
+    r"|[^\n]{0,80}?\brequires user and assistant turns to strictly alternate and rejected this conversation's shape"
+    r"|[^\n]{0,80}?\brefused this request because of a policy on your account"
+    r"|hermes couldn't verify [^\n]{1,80}?'s security certificate, so the connection was refused"
+    r"|this conversation holds a result from a connected app that may only go to a model that does not train on your data"
+    r"|a firewall/CDN in front of [^\n]{1,80}? blocked the request before it reached the model"
     r"|provider reported usage/credit exhaustion\b"
     r"|[^\n]{0,80}?\brejected your (?:api key|sign-in), so the model can't be reached\."
     r"|[^\n]{0,80}?\brejected the request and retrying won't help\. pick another model with /model"
@@ -1723,6 +1730,14 @@ _HOST_MODEL_FAILURE_RE = re.compile(
 def _is_host_model_failure(content: str) -> bool:
     """True for Hermes's own report of a model provider refusal."""
     return bool(_HOST_MODEL_FAILURE_RE.match((content or "").lstrip().lstrip(chr(0xFEFF))))
+
+
+def _is_scheduled_notice(content, metadata):
+    # Final reminders can start with the same glyphs as interactive progress updates.
+    if any(str(metadata.get(key) or "").strip().lower() in _ADMIN_NOTICE_METADATA_TYPES
+           for key in _ADMIN_NOTICE_METADATA_KEYS):
+        return True
+    return bool(re.match(r"^[⚠⛔]️?\s+Cron\s+(?:job\b|watchdog\b|monitor\b|['\"])", (content or "").lstrip()))
 
 
 def _is_hermes_admin_notice(
@@ -3312,6 +3327,8 @@ class InkboxAdapter(BasePlatformAdapter):
             return SendResult(success=False, error=f"Slack file delivery failed or could not be confirmed: {exc}", raw_response={"inkbox_no_retry": True})
 
     def _is_whatsapp_media_route(self, chat_id, metadata):
+        if scheduled_text.pinned_imessage(chat_id, metadata) is not None:
+            return False
         if str(chat_id).startswith("companion:"):
             receiver = getattr(self, "_companion", None)
             row = receiver.rows.get(str(chat_id).removeprefix("companion:")) if receiver else None
@@ -3326,6 +3343,8 @@ class InkboxAdapter(BasePlatformAdapter):
         metadata: Optional[Dict[str, Any]],
     ) -> bool:
         """Whether a native media send belongs on the iMessage channel."""
+        if scheduled_text.pinned_imessage(chat_id, metadata) is not None:
+            return True
         if self._is_slack_media_route(chat_id, metadata):
             return False
         if str(chat_id).startswith("companion:"):
@@ -3352,6 +3371,9 @@ class InkboxAdapter(BasePlatformAdapter):
         metadata: Optional[Dict[str, Any]],
     ) -> Tuple[str, str, str]:
         """Resolve conversation id, recipient number, and thread id."""
+        pinned = scheduled_text.pinned_imessage(chat_id, metadata)
+        if pinned is not None:
+            return pinned, "", str((metadata or {}).get("thread_id") or "")
         if str(chat_id).startswith("companion:"):
             receiver = self._companion
             row = receiver.rows.get(str(chat_id).removeprefix("companion:")) if receiver else None
@@ -3403,6 +3425,11 @@ class InkboxAdapter(BasePlatformAdapter):
         local_path: Optional[str] = None,
     ) -> SendResult:
         """Upload local media when needed, then send one native iMessage attachment."""
+        pinned = scheduled_text.pinned_imessage(chat_id, metadata)
+        if pinned is not None:
+            sender = getattr(self, "_reply_identity", None)
+            if not pinned or not sender or str(sender.id) != str(self._identity_id):
+                return SendResult(success=False, error="Invalid scheduled iMessage destination")
         receiver = self._companion if str(chat_id).startswith("companion:") else None
         row = receiver.rows.get(str(chat_id).removeprefix("companion:")) if receiver else None
         turn = receiver.active.get(str(chat_id)) if receiver else None
@@ -3746,10 +3773,25 @@ class InkboxAdapter(BasePlatformAdapter):
         """
         from . import scheduled_whatsapp
         scheduled = metadata or {}
+        if "job_id" in scheduled:
+            thread = scheduled.get("thread_id")
+            destination = scheduled_text.address(chat_id, thread)
+            if destination:
+                if (content or "").strip().upper() == "[SILENT]":
+                    return SendResult(success=True, message_id="suppressed-silent-marker")
+                limit = IMESSAGE_MAX_LENGTH if destination[0] == "imessage" else SMS_MAX_LENGTH
+                if (reply_to or len(content or "") > limit or _is_host_model_failure(content)
+                        or _is_scheduled_notice(content, scheduled)):
+                    return SendResult(success=False, error="Invalid scheduled text result",
+                                      raw_response={"inkbox_no_retry": True})
+                return await scheduled_text.send(self, destination, content, scheduled)
+            if str(thread).startswith("inkbox-") and not scheduled.get("mode") and not scheduled_whatsapp.whatsapp_route(chat_id, thread):
+                return SendResult(success=False, error="Schedule requires an explicit reply destination",
+                                  raw_response={"inkbox_no_retry": True})
         if "job_id" in scheduled and scheduled_whatsapp.whatsapp_route(chat_id, scheduled.get("thread_id")):
             if (content or "").strip().upper() == "[SILENT]":
                 return SendResult(success=True, message_id="suppressed-silent-marker")
-            if reply_to or _is_host_model_failure(content) or _is_hermes_admin_notice(content, scheduled):
+            if reply_to or _is_host_model_failure(content) or _is_scheduled_notice(content, scheduled):
                 return SendResult(success=False, error="Invalid scheduled WhatsApp result",
                                   raw_response={"inkbox_no_retry": True})
             return await scheduled_whatsapp.send(self, chat_id, content, scheduled)
@@ -3786,11 +3828,12 @@ class InkboxAdapter(BasePlatformAdapter):
             for key, at in list(replied.items()):
                 if now - at > _MODEL_FAILURE_REPLY_WINDOW_SECONDS:
                     replied.pop(key, None)
-            if str(chat_id) in replied:
+            failure_key = (str(chat_id), str((metadata or {}).get("message_id") or reply_to or ""))
+            if failure_key in replied:
                 logger.info("[Inkbox] Suppressed a repeated model failure notice for chat %s", chat_id)
                 self._stop_imessage_typing_for_chat(chat_id)
                 return SendResult(success=True, message_id="suppressed-model-failure-notice")
-            replied[str(chat_id)] = now
+            replied[failure_key] = now
             from inkbox.model_refusals import refusal_reply
             # An account refusal gets the reply that says how to fix it; never the provider's text.
             refusal = refusal_reply(content)
@@ -10639,6 +10682,8 @@ class InkboxAdapter(BasePlatformAdapter):
                  "stored_message_id": str(item.get("id") or "") if channel == "email" else "",
                  "conversation_kind": "group" if event.source.chat_type == "group" else "direct"}
         hosted_conversation.scope_thread(event)
+        if channel in ("sms", "imessage"):
+            route["session_thread_id"] = event.source.thread_id
         journal = self._conversation_state()
         key = str(event.source.chat_id)
         journal.row(key)["chat_type"] = event.source.chat_type
@@ -10869,6 +10914,9 @@ async def send_inkbox_direct(
     cron delivery and ``send_message`` calls outside an active gateway.
     """
     from .scheduled_whatsapp import whatsapp_route
+    if (str(chat_id).removeprefix("inkbox:").startswith("scheduled-")
+            or str(thread_id).startswith(("inkbox-", "imessage:", "sms:"))):
+        return {"error": "Scheduled delivery requires a verified gateway route"}
     if whatsapp_route(chat_id, thread_id):
         return {"error": "WhatsApp delivery requires the authorized gateway"}
     if not INKBOX_AVAILABLE:
