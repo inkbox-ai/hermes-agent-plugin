@@ -24,7 +24,7 @@ from inkbox_plugin.native_turns import NativeTurns
 from inkbox_plugin.native_envelope import route_for
 
 
-@pytest.mark.parametrize("mode,scenario", [(mode, "normal") for mode in ("email", "sms", "whatsapp", "imessage", "slack")] + [("whatsapp", "stop"), ("email", "recovered"), ("email", "recovered_failure"), ("sms", "group_interrupt"), ("whatsapp", "preworker"), ("whatsapp", "producer_unicode"), ("email", "long_email"), ("whatsapp", "preadmission"), ("whatsapp", "outgoing_media"), ("sms", "remote_media"), ("email", "recovered_skill"), ("email", "recovered_later_guard"), ("email", "shared_busy"), ("email", "shared_busy_failure"), ("email", "shared_busy_empty"), ("email", "shared_busy_cancel")] + [(mode, case) for mode in ("email", "whatsapp") for case in ("late_terminal", "late_inflight", "late_empty", "late_delivery")] + [("email", "shared_busy_late_terminal"), ("email", "shared_busy_late_inflight"), ("imessage", "managed_open"), ("imessage", "native_denied"), ("imessage", "model_quota"), ("whatsapp", "model_quota")])
+@pytest.mark.parametrize("mode,scenario", [(mode, "normal") for mode in ("email", "sms", "whatsapp", "imessage", "slack")] + [("email", "reply_accepted"), ("email", "reply_pending"), ("email", "reply_pending_empty"), ("email", "reply_accepted_empty"), ("whatsapp", "stop"), ("email", "recovered"), ("email", "recovered_failure"), ("sms", "group_interrupt"), ("whatsapp", "preworker"), ("whatsapp", "producer_unicode"), ("email", "long_email"), ("whatsapp", "preadmission"), ("whatsapp", "outgoing_media"), ("sms", "remote_media"), ("email", "recovered_skill"), ("email", "recovered_later_guard"), ("email", "shared_busy"), ("email", "shared_busy_failure"), ("email", "shared_busy_empty"), ("email", "shared_busy_cancel")] + [(mode, case) for mode in ("email", "whatsapp") for case in ("late_terminal", "late_inflight", "late_empty", "late_delivery")] + [("email", "shared_busy_late_terminal"), ("email", "shared_busy_late_inflight"), ("imessage", "managed_open"), ("imessage", "native_denied"), ("imessage", "model_quota"), ("whatsapp", "model_quota")])
 def test_real_authority_restores_owned_event_and_delivers_once(tmp_path, monkeypatch, mode, scenario):
     is_busy = scenario.startswith("shared_busy")
     is_late = "late_" in scenario
@@ -219,6 +219,26 @@ def test_real_authority_restores_owned_event_and_delivers_once(tmp_path, monkeyp
             worker = runner._run_agent_start_turn_worker(context, model)
             started.set()
             answer = await asyncio.shield(worker.executor_task)
+            if scenario.startswith("reply_"):
+                from inkbox.remote_mcp import RemoteMcp
+                from inkbox_plugin import terminal_reply
+                path = tmp_path / "reply.sqlite"
+                monkeypatch.setattr(terminal_reply, "journal_path", lambda _: path)
+                remote = RemoteMcp(api_key="synthetic", base_url=adapter._base_url,
+                                   identity=adapter._identity_id, journal_path=path)
+                journal = remote.terminal_replies(journal_path=path)
+                key = terminal_reply.source_hash(terminal_reply.route_source(reply_route.get()))
+                journal.reserve(key, "reply", "a" * 64)
+                journal.mark_submitted(key, "reply")
+                if scenario.startswith("reply_accepted"):
+                    journal.accept(key, "reply", "confirmation")
+                answer = "Done"
+                if scenario.endswith("_empty"):
+                    answer = await runner._hmwa_deliver_turn_response(
+                        event, source, NS(session_id=session_key), session_key, run_generation,
+                        {}, [], "[SILENT]", None, True,
+                    )
+                    assert answer == ""
             execution_result.get()["result"] = {"final_response": answer, "messages": []}
             if scenario == "model_quota":
                 execution_result.get()["result"] = {"final_response": "", "messages": [], "failed": True,
@@ -285,6 +305,19 @@ def test_real_authority_restores_owned_event_and_delivers_once(tmp_path, monkeyp
                 monkeypatch.setattr(authority, "_schedule", schedule)
                 schedule(receipt.ref)
             else:
+                if scenario.startswith("reply_"):
+                    from inkbox_plugin import native_envelope
+                    monkeypatch.setattr(native_envelope, "has_history", lambda event: True)
+                    task = await adapter._enqueue(original)
+                    if scenario.startswith("reply_accepted"):
+                        await asyncio.wait_for(task, 5)
+                        assert completions == [("original-event", "success")]
+                    else:
+                        with pytest.raises(RuntimeError, match="Conversation turn did not complete"):
+                            await asyncio.wait_for(task, 5)
+                        assert completions == [("original-event", "failure")]
+                    assert len(executed) == 1 and not sent
+                    return
                 if scenario == "sms_consent":
                     from inkbox_plugin import native_envelope
                     from inkbox_plugin.managed_work import DeliveryFailed

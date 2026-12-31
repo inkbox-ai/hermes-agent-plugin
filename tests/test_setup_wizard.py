@@ -13,7 +13,7 @@ sys.modules.setdefault("inkbox_plugin", pkg)
 from inkbox_plugin import setup_wizard
 
 
-@pytest.mark.parametrize(("installed", "expected"), [("0.5.9", False), ("0.7.2", False), ("0.7.3", False), ("0.7.4", False), ("0.7.6", False), ("0.7.7", False), ("0.7.11", False), ("0.7.40", False), ("0.7.43", False), ("0.7.44", False), ("0.7.53", False), ("0.7.54", False), ("0.7.62", False), ("0.7.67", True), ("0.7.64", True)])
+@pytest.mark.parametrize(("installed", "expected"), [("0.5.9", False), ("0.7.2", False), ("0.7.3", False), ("0.7.4", False), ("0.7.6", False), ("0.7.7", False), ("0.7.11", False), ("0.7.40", False), ("0.7.43", False), ("0.7.44", False), ("0.7.53", False), ("0.7.54", False), ("0.7.62", False), ("0.7.64", False), ("0.7.66", False), ("0.7.67", True), ("0.7.68", True)])
 @pytest.mark.parametrize("with_packaging", [True, False])
 def test_installed_sdk_meets_companion_minimum(monkeypatch, installed, expected, with_packaging):
     monkeypatch.setattr(setup_wizard.importlib.metadata, "version", lambda _name: installed)

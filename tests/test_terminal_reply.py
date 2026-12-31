@@ -286,3 +286,46 @@ def test_private_rejection_withholds_group_text_and_renews_only_after_rejection(
         assert operations[0] != operations[1] == operations[2]
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode", ["email", "sms"])
+@pytest.mark.parametrize("state", ["accepted", "pending", "sender_rejected", "rejected", "unavailable", "different_source"])
+def test_final_delivery_counts_only_confirmed_replies(tmp_path, monkeypatch, mode, state):
+    from unittest.mock import AsyncMock
+
+    from gateway.platforms.base import BasePlatformAdapter
+    from inkbox_plugin import terminal_reply
+    from inkbox_plugin.adapter import InkboxAdapter
+
+    path = tmp_path / "terminal.sqlite"
+    remote = RemoteMcp(api_key="synthetic", base_url="https://inkbox.ai", identity="example", journal_path=path)
+    journal = remote.terminal_replies(journal_path=path)
+    route = {"mode": mode, "chat_id": "chat", "message_id": "event", "stored_message_id": "original"}
+    key = terminal_reply.source_hash(terminal_reply.route_source(route))
+    operation = "reply:sender" if state == "sender_rejected" else "reply"
+    journal.reserve(key, operation, "a" * 64)
+    if state not in {"rejected", "sender_rejected"}:
+        journal.mark_submitted(key, operation)
+    if state in {"accepted", "different_source"}:
+        journal.accept(key, operation, "confirmed")
+    if state == "different_source":
+        route["stored_message_id"] = "next"
+    if state in {"rejected", "sender_rejected"}:
+        journal.reject(key, operation)
+    monkeypatch.setattr(terminal_reply, "journal_path", lambda _: tmp_path if state == "unavailable" else path)
+    fallback = AsyncMock()
+    monkeypatch.setattr(BasePlatformAdapter, "_send_final_text", fallback, raising=False)
+    adapter = object.__new__(InkboxAdapter)
+    adapter._identity_id = "example"
+    adapter._base_url = "https://inkbox.ai"
+    event = SimpleNamespace(source=SimpleNamespace(chat_id="chat"), message_id="event",
+                            metadata={"inkbox_reply_route": route}, _inkbox_producer_execution=True)
+    results = []
+    args = (event, "session", "[SILENT]", {}, False, 0)
+    if mode == "email":
+        asyncio.run(adapter._send_final_text(*args, results.append))
+    else:
+        asyncio.run(adapter._send_final_text(*args, record_delivery=results.append))
+    assert fallback.await_count == int(state in {"rejected", "different_source"})
+    assert [(result.success, result.message_id) for result in results] == ([(True, "confirmed")] if state == "accepted" else [])
+    assert getattr(event, "_inkbox_delivery_results", []) == ([True] if state == "accepted" else [])
