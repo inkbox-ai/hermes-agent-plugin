@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.55 (unreleased)
+
+- Clarify how to reply to the original requester when a saved reminder suggests a new email or a different subject.
+
 ## 0.2.54 (unreleased)
 
 - Send scheduled iMessage attachments to the same conversation as the reminder text.
