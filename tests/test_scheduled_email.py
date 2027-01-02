@@ -280,3 +280,35 @@ def test_delivery_edit_requires_original_conversation(native, monkeypatch, direc
     assert not calls
     assert create(**edit, deliver="local")["success"]
     assert calls.pop()["deliver"] == "local"
+
+
+@pytest.mark.parametrize("direct", [True, False])
+def test_requester_reminder_uses_one_reply_even_with_conflicting_saved_instructions(native, route, direct):
+    owner, create, calls = native
+    prompt = (
+        "Email the original requester. Send a new email with subject Reminder "
+        "using the email send tool. Body: Check the garden."
+    )
+    assert create(prompt=prompt, direct=direct)["success"]
+    job, = calls
+    assert job["deliver"] == "local"
+    task, context = job["prompt"].split(email.MARKER)
+    assert task.strip() == prompt
+    assert json.loads(context) == {"message_id": str(route[1].id), "reply_to": "requester@example.com"}
+
+    advice = owner.begin("job", "run", "cron")["context"]
+    assert "take precedence" in advice
+    assert "new email" in advice and "subject" in advice
+    assert "inkbox_email_reply once" in advice
+    assert "reply_all=false" in advice
+    assert "empty cc and bcc" in advice
+    assert "stop without guessing" in advice
+
+
+def test_creation_guides_requester_reminders_without_changing_other_destinations():
+    advice = email.guidance("inkbox", {"mode": "email"})
+    assert "threaded reply" in advice
+    assert "new email" in advice and "subject" in advice
+    assert "explicit third parties" in advice
+    assert email.guidance("inkbox", {"mode": "email", "companion": True}) is None
+    assert email.guidance("inkbox", {"mode": "sms"}) is None
